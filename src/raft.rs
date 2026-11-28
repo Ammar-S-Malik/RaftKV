@@ -156,6 +156,10 @@ pub struct RaftNode {
     sent_index: BTreeMap<NodeId, Index>,
     /// New entries were proposed and need to go out.
     pending_broadcast: bool,
+    /// Highest log index known to be safely on this node's disk (fsynced).
+    /// A leader only counts its own copy of an entry towards a majority once
+    /// the entry is durable; otherwise a crash could lose a committed entry.
+    durable: Index,
     rng: ChaCha8Rng,
     outbox: Vec<Envelope>,
     applied: Vec<Applied>,
@@ -169,6 +173,7 @@ impl RaftNode {
         let (hs, log) = disk.load();
         let peers = cfg.nodes.iter().copied().filter(|&n| n != cfg.id).collect();
         let rng = ChaCha8Rng::seed_from_u64(cfg.seed);
+        let durable = log.last().map_or(0, |e| e.index);
         let mut node = RaftNode {
             cfg,
             peers,
@@ -188,6 +193,7 @@ impl RaftNode {
             match_index: BTreeMap::new(),
             sent_index: BTreeMap::new(),
             pending_broadcast: false,
+            durable,
             rng,
             outbox: Vec::new(),
             applied: Vec::new(),
@@ -271,8 +277,9 @@ impl RaftNode {
         Some((index, self.hs.term))
     }
 
-    /// Messages this node wants to send. The disk is synced first, so nothing
-    /// leaves the node before the state it depends on is durable.
+    /// Messages this node wants to send. The disk is synced (fsynced) first, so
+    /// nothing leaves the node before the state it depends on is durable. Call
+    /// this before `take_applied` and before answering any client.
     pub fn take_messages(&mut self) -> Vec<Envelope> {
         if self.pending_broadcast {
             self.pending_broadcast = false;
@@ -282,9 +289,9 @@ impl RaftNode {
                 }
             }
         }
-        if !self.outbox.is_empty() {
-            self.disk.sync();
-        }
+        self.disk.sync();
+        self.durable = self.last_index();
+        self.maybe_commit(); // Our own copies just became durable.
         std::mem::take(&mut self.outbox)
     }
 
@@ -508,6 +515,9 @@ impl RaftNode {
         if self.role != Role::Leader {
             return;
         }
+        if self.last_index() <= self.commit_index {
+            return;
+        }
         let mut n = self.last_index();
         while n > self.commit_index {
             // Entries from earlier terms are never committed by counting copies
@@ -516,7 +526,8 @@ impl RaftNode {
             if self.term_at(n) != Some(self.hs.term) {
                 break;
             }
-            let copies = 1 + self.match_index.values().filter(|&&m| m >= n).count();
+            let ours = (self.durable >= n) as usize;
+            let copies = ours + self.match_index.values().filter(|&&m| m >= n).count();
             if copies >= self.quorum() {
                 self.commit_index = n;
                 self.apply_committed();
@@ -567,6 +578,7 @@ impl RaftNode {
         let new = &entries[skip..];
         if let Some(first) = new.first() {
             self.log.truncate((first.index - 1) as usize);
+            self.durable = self.durable.min(first.index - 1);
             self.log.extend_from_slice(new);
             self.disk.append_entries(new);
         }
@@ -648,6 +660,7 @@ mod tests {
         }
         assert_eq!(n.role(), Role::Leader);
         n.propose(9, 0, put("a", "1")).unwrap();
+        n.take_messages(); // fsync: only now is the leader's own copy durable
         let applied = n.take_applied();
         assert_eq!(applied.last().unwrap().payload, Payload::Cmd { client: 9, seq: 0, cmd: put("a", "1") });
         assert_eq!(n.kv().get("a").map(String::as_str), Some("1"));
