@@ -45,18 +45,20 @@ struct Args {
     peers: BTreeMap<NodeId, String>,
     listen: Option<String>,
     data: PathBuf,
+    snapshot_every: u64,
 }
 
 fn usage(err: &str) -> ! {
     if !err.is_empty() {
         eprintln!("error: {err}");
     }
-    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR]");
+    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR] [--snapshot-every N]");
     std::process::exit(2);
 }
 
 fn parse_args() -> Args {
     let (mut id, mut peers, mut listen, mut data) = (None, BTreeMap::new(), None, None);
+    let mut snapshot_every = 10_000u64;
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().unwrap_or_else(|| usage(&format!("{flag} needs a value")));
@@ -71,6 +73,9 @@ fn parse_args() -> Args {
             }
             "--listen" => listen = Some(value()),
             "--data" => data = Some(PathBuf::from(value())),
+            "--snapshot-every" => {
+                snapshot_every = value().parse().unwrap_or_else(|_| usage("--snapshot-every must be a number"))
+            }
             "-h" | "--help" => usage(""),
             other => usage(&format!("unknown argument {other}")),
         }
@@ -80,7 +85,7 @@ fn parse_args() -> Args {
         usage("--peers must include this node's own id and address");
     }
     let data = data.unwrap_or_else(|| PathBuf::from(format!("data/n{id}")));
-    Args { id, peers, listen, data }
+    Args { id, peers, listen, data, snapshot_every }
 }
 
 /// Everything the driver reacts to.
@@ -100,9 +105,18 @@ async fn main() -> std::io::Result<()> {
     let id = args.id;
     let disk = FileDisk::open(&args.data)?;
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 ^ id;
-    let cfg = Config::new(id, args.peers.keys().copied().collect(), seed);
+    let mut cfg = Config::new(id, args.peers.keys().copied().collect(), seed);
+    cfg.snapshot_every = args.snapshot_every;
     let node = RaftNode::new(cfg, Box::new(disk));
-    log(id, format!("started: term {}, {} log entries on disk", node.term(), node.last_index()));
+    log(
+        id,
+        format!(
+            "started: term {}, snapshot up to {}, log up to {}",
+            node.term(),
+            node.snapshot_index(),
+            node.last_index()
+        ),
+    );
 
     let (events_tx, events_rx) = mpsc::unbounded_channel::<Event>();
 
@@ -197,6 +211,18 @@ async fn driver(
                 let _ = reply.send(resp);
             }
         }
+        // Requests whose entries were skipped over by an installed snapshot never
+        // show up above. Tell those clients to retry: the request numbering makes
+        // the retry safe, and it gets the saved answer if the command already ran.
+        if node.take_snapshot_installed().is_some() {
+            let done = node.last_applied();
+            let skipped: Vec<Index> = waiting.range(..=done).map(|(&i, _)| i).collect();
+            for i in skipped {
+                if let Some((_, reply)) = waiting.remove(&i) {
+                    let _ = reply.send(Response::Error("state replaced by a snapshot; retry".into()));
+                }
+            }
+        }
 
         if (node.role(), node.term()) != last_role {
             last_role = (node.role(), node.term());
@@ -218,6 +244,7 @@ fn status(node: &RaftNode) -> Status {
         commit_index: node.commit_index(),
         last_applied: node.last_applied(),
         last_log_index: node.last_index(),
+        snapshot_index: node.snapshot_index(),
     }
 }
 

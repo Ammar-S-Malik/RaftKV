@@ -89,18 +89,22 @@ fn main() {
 }
 
 fn print_status(nodes: &[String]) {
-    println!("{:<22} {:>4}  {:<9} {:>6}  {:>6}  {:>8}  {:>8}", "node", "id", "role", "term", "leader", "commit", "last log");
+    println!(
+        "{:<22} {:>4}  {:<9} {:>6}  {:>6}  {:>8}  {:>8}  {:>8}",
+        "node", "id", "role", "term", "leader", "commit", "last log", "snapshot"
+    );
     for addr in nodes {
         match ClusterClient::status(addr) {
             Ok(s) => println!(
-                "{:<22} {:>4}  {:<9} {:>6}  {:>6}  {:>8}  {:>8}",
+                "{:<22} {:>4}  {:<9} {:>6}  {:>6}  {:>8}  {:>8}  {:>8}",
                 addr,
                 s.id,
                 s.role,
                 s.term,
                 s.leader.map_or("-".to_string(), |l| l.to_string()),
                 s.commit_index,
-                s.last_log_index
+                s.last_log_index,
+                s.snapshot_index
             ),
             Err(e) => println!("{addr:<22}  down ({e})"),
         }

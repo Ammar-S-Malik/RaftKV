@@ -62,6 +62,8 @@ pub struct Status {
     pub commit_index: u64,
     pub last_applied: u64,
     pub last_log_index: u64,
+    /// Entries up to here have been folded into a snapshot and dropped.
+    pub snapshot_index: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
