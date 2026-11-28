@@ -1,9 +1,9 @@
-//! A deterministic simulator for a Raft cluster.
+//! A deterministic simulator for a Raft cluster and its clients.
 //!
-//! Everything (the network, the clocks, the faults, the commands sent to the
-//! cluster) is driven by one random number generator seeded from a single
-//! `u64`. The same seed always produces exactly the same run, message for
-//! message, so any failure can be replayed.
+//! Everything (the network, the clocks, the faults, what the clients do) is
+//! driven by one random number generator seeded from a single `u64`. The same
+//! seed always produces exactly the same run, message for message, so any
+//! failure can be replayed.
 //!
 //! The simulated network can:
 //! - delay messages by a random number of ticks (which also reorders them),
@@ -11,21 +11,38 @@
 //! - deliver a message twice,
 //! - split the nodes into groups that can't hear each other (a partition).
 //!
-//! The run has two halves. During the **chaos** half all of the above happen
-//! while commands keep arriving at whoever is leader. During the **calm** half
-//! the network is healthy (no loss, no partitions, 1-3 tick delays), and every
-//! node must end up with one leader and the exact same applied log.
+//! Nodes can also **crash**: everything in memory is lost, the disk survives,
+//! and the node restarts from its disk some time later.
+//!
+//! Clients send get/put/delete requests over that network to whichever node
+//! they think is the leader, and record exactly what they saw: when they asked,
+//! when (and whether) they got an answer, and what it was. That history is fed
+//! to the linearizability checker at the end.
+//!
+//! The run has two halves. During the **chaos** half all of the above happen.
+//! During the **calm** half the network is healthy (no loss, no partitions,
+//! 1-3 tick delays), and every node must end up with one leader and the exact
+//! same applied log.
 //!
 //! All collections here are ordered (`BTreeMap`, `Vec`), never `HashMap`,
 //! because `HashMap` iteration order changes from run to run and would break
 //! determinism.
 
 use crate::kv::Command;
+use crate::linearizability::{self, Op, OpKind, Outcome};
 use crate::raft::{Bugs, Config, Envelope, Index, Message, NodeId, Payload, RaftNode, Role, Term};
 use crate::storage::MemDisk;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::BTreeMap;
+
+pub type ClientId = u64;
+
+/// Most states the linearizability checker may explore per key.
+const CHECK_BUDGET: usize = 2_000_000;
+
+/// Clients send nothing new during the last this-many ticks of a run.
+const QUIET_TICKS: u64 = 200;
 
 /// Settings for one simulated run.
 #[derive(Clone, Debug)]
@@ -34,7 +51,7 @@ pub struct SimConfig {
     pub nodes: usize,
     /// Ticks of chaos (lossy, partitioned network).
     pub chaos_ticks: u64,
-    /// Ticks of calm (perfect network) at the end.
+    /// Ticks of calm (healthy network) at the end.
     pub calm_ticks: u64,
     pub drop_rate: f64,
     pub duplicate_rate: f64,
@@ -42,12 +59,17 @@ pub struct SimConfig {
     pub max_delay: u64,
     /// Chance per tick that the partition layout changes.
     pub partition_rate: f64,
-    /// Chance per tick (during chaos) that a command is sent to a random node.
-    /// It's accepted only if that node is the leader.
-    pub propose_rate: f64,
+    /// Chance per tick (during chaos) that a random node crashes.
+    pub crash_rate: f64,
+    /// Number of clients sending requests.
+    pub clients: usize,
+    /// Number of distinct keys the clients use. Fewer keys, more conflicts.
+    pub keys: usize,
+    /// A client gives up waiting for an answer after this many ticks.
+    pub client_timeout: u64,
     /// Print what happens, tick by tick.
     pub verbose: bool,
-    /// Deliberate bugs to switch on in every node (for testing the checks).
+    /// Deliberate bugs to switch on (for testing the checks).
     pub bugs: Bugs,
 }
 
@@ -67,7 +89,10 @@ impl SimConfig {
             min_delay,
             max_delay: min_delay + rng.gen_range(0..=8),
             partition_rate: rng.gen_range(0.0..0.02),
-            propose_rate: rng.gen_range(0.05..0.8),
+            crash_rate: rng.gen_range(0.0..0.005),
+            clients: rng.gen_range(1..=6),
+            keys: rng.gen_range(1..=4),
+            client_timeout: 100,
             verbose: false,
             bugs: Bugs::default(),
         }
@@ -91,6 +116,16 @@ pub struct SimReport {
     pub committed: Index,
     /// Applies checked against the cluster-wide record, summed over all nodes.
     pub applies_checked: u64,
+    /// Client operations that got an answer.
+    pub ops_ok: u64,
+    /// Client operations that timed out (outcome unknown).
+    pub ops_unknown: u64,
+    /// Times a client re-sent a request after a timeout or a redirect.
+    pub retries: u64,
+    /// Node crashes.
+    pub crashes: u64,
+    /// `Some(true)` linearizable, `Some(false)` not, `None` checker out of budget.
+    pub linearizable: Option<bool>,
     pub messages_delivered: u64,
     /// A fingerprint of every delivery, used to prove two runs were identical.
     pub trace_hash: u64,
@@ -102,15 +137,59 @@ impl SimReport {
     }
 }
 
+/// Anything travelling over the simulated network.
+#[derive(Clone, Debug)]
+enum NetMsg {
+    Raft(Envelope),
+    Request { client: ClientId, req: u64, node: NodeId, cmd: Command },
+    Response { client: ClientId, req: u64, from: NodeId, reply: Reply },
+}
+
+#[derive(Clone, Debug)]
+enum Reply {
+    /// Done; carries what the map returned.
+    Done(Option<String>),
+    /// "I'm not the leader; try this one."
+    NotLeader(Option<NodeId>),
+}
+
+#[derive(Clone, Debug)]
+enum ClientState {
+    Idle { until: u64 },
+    Waiting { req: u64, op: usize, deadline: u64 },
+}
+
+#[derive(Clone, Debug)]
+struct Client {
+    id: ClientId,
+    /// The node this client thinks is the leader.
+    target: NodeId,
+    next_req: u64,
+    /// The command being worked on, kept so it can be re-sent.
+    cmd: Option<Command>,
+    /// Whether the current command has been sent at least once.
+    sent_once: bool,
+    state: ClientState,
+}
+
 pub struct Sim {
     cfg: SimConfig,
     rng: ChaCha8Rng,
     now: u64,
     nodes: Vec<RaftNode>,
+    /// Each node's config and disk, to restart it after a crash.
+    configs: Vec<Config>,
+    disks: Vec<MemDisk>,
+    /// Whether each node is running. A crashed node's `RaftNode` is stale and ignored.
+    up: Vec<bool>,
+    /// When each crashed node comes back.
+    restart_at: Vec<u64>,
+    crashes: u64,
     /// Messages in flight, keyed by (delivery time, sequence number).
-    in_flight: BTreeMap<(u64, u64), Envelope>,
+    in_flight: BTreeMap<(u64, u64), NetMsg>,
     next_seq: u64,
     /// Partition group of each node. Nodes only hear nodes in the same group.
+    /// Clients can always reach every node.
     group: Vec<u8>,
     /// The leader seen in each term. Election safety says there can only be one.
     leaders: BTreeMap<Term, NodeId>,
@@ -119,6 +198,15 @@ pub struct Sim {
     applied_log: BTreeMap<Index, (Term, Payload, NodeId)>,
     /// Last index each node applied, to check nothing is skipped or repeated.
     node_applied: Vec<Index>,
+    /// Per node: client requests proposed at a log index, waiting to be applied.
+    pending: Vec<BTreeMap<Index, (Term, ClientId, u64)>>,
+    clients: Vec<Client>,
+    /// Every client operation, in the order they were started.
+    history: Vec<Op>,
+    /// Times a client re-sent a request (after a timeout or a redirect).
+    retries: u64,
+    /// Logical clock for the history: ticks once per client send or receive.
+    events: u64,
     violations: Vec<String>,
     proposals: u64,
     applies_checked: u64,
@@ -131,18 +219,40 @@ impl Sim {
     pub fn new(cfg: SimConfig) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
         let ids: Vec<NodeId> = (1..=cfg.nodes as NodeId).collect();
-        let nodes = ids
+        let configs: Vec<Config> = ids
             .iter()
             .map(|&id| {
                 let mut c = Config::new(id, ids.clone(), rng.gen());
                 c.bugs = cfg.bugs.clone();
-                RaftNode::new(c, Box::new(MemDisk::new()))
+                c
+            })
+            .collect();
+        let disks: Vec<MemDisk> = ids.iter().map(|_| MemDisk::new()).collect();
+        let nodes = configs
+            .iter()
+            .zip(&disks)
+            .map(|(c, d)| RaftNode::new(c.clone(), Box::new(d.clone())))
+            .collect();
+        let clients = (0..cfg.clients as ClientId)
+            .map(|id| Client {
+                id,
+                target: rng.gen_range(1..=cfg.nodes as NodeId),
+                next_req: 0,
+                cmd: None,
+                sent_once: false,
+                state: ClientState::Idle { until: rng.gen_range(0..50) },
             })
             .collect();
         Sim {
             group: vec![0; cfg.nodes],
             last_role: vec![(Role::Follower, 0); cfg.nodes],
             node_applied: vec![0; cfg.nodes],
+            pending: vec![BTreeMap::new(); cfg.nodes],
+            up: vec![true; cfg.nodes],
+            restart_at: vec![u64::MAX; cfg.nodes],
+            configs,
+            disks,
+            crashes: 0,
             cfg,
             rng,
             now: 0,
@@ -151,6 +261,10 @@ impl Sim {
             next_seq: 0,
             leaders: BTreeMap::new(),
             applied_log: BTreeMap::new(),
+            clients,
+            history: Vec::new(),
+            retries: 0,
+            events: 0,
             violations: Vec::new(),
             proposals: 0,
             applies_checked: 0,
@@ -169,6 +283,8 @@ impl Sim {
             }
         }
         let final_leader = self.check_converged();
+        let linearizable = self.check_history();
+        let answered = self.history.iter().filter(|op| op.ret.is_some()).count() as u64;
         SimReport {
             seed: self.cfg.seed,
             terms_with_leader: self.leaders.len(),
@@ -177,6 +293,11 @@ impl Sim {
             proposals: self.proposals,
             committed: self.nodes.iter().map(|n| n.commit_index()).max().unwrap_or(0),
             applies_checked: self.applies_checked,
+            ops_ok: answered,
+            ops_unknown: self.history.len() as u64 - answered,
+            retries: self.retries,
+            crashes: self.crashes,
+            linearizable,
             messages_delivered: self.delivered,
             trace_hash: self.trace_hash,
             violations: self.violations,
@@ -203,42 +324,39 @@ impl Sim {
             self.log(|| format!("partition changed: groups {layout}"));
         }
 
-        // 2. Maybe send a command to a random node (chaos only).
-        if !self.calm() && self.rng.gen_bool(self.cfg.propose_rate) {
+        // 2. Maybe crash a node (chaos only). Restart crashed nodes when due,
+        //    and all of them once the calm half begins.
+        if !self.calm() && self.rng.gen_bool(self.cfg.crash_rate) {
             let i = self.rng.gen_range(0..self.nodes.len());
-            let key = format!("k{}", self.rng.gen_range(0..5));
-            let cmd = match self.rng.gen_range(0..10) {
-                0 => Command::Delete { key },
-                1 => Command::Get { key },
-                _ => Command::Put { key, value: format!("v{}", self.proposals) },
-            };
-            if let Some((index, term)) = self.nodes[i].propose(cmd) {
-                self.proposals += 1;
-                let id = self.nodes[i].id();
-                self.log(|| format!("node {id} accepted a command at index {index} (term {term})"));
-                self.collect(i);
+            if self.up[i] {
+                self.crash(i);
+            }
+        }
+        for i in 0..self.nodes.len() {
+            if !self.up[i] && (self.now >= self.restart_at[i] || self.calm()) {
+                self.restart(i);
             }
         }
 
-        // 3. Deliver every message that is due.
+        // 3. Clients start new requests and retry old ones.
+        for c in 0..self.clients.len() {
+            self.client_tick(c);
+        }
+
+        // 4. Deliver every message that is due.
         while let Some(entry) = self.in_flight.first_entry() {
             if entry.key().0 > self.now {
                 break;
             }
-            let env = entry.remove();
-            if self.group[(env.from - 1) as usize] != self.group[(env.to - 1) as usize] {
-                continue; // Cut off by the partition.
-            }
-            self.fingerprint(&env);
-            self.delivered += 1;
-            let to = (env.to - 1) as usize;
-            self.nodes[to].step(env);
-            self.collect(to);
-            self.observe();
+            let msg = entry.remove();
+            self.deliver(msg);
         }
 
-        // 4. Every node's clock moves forward one tick.
+        // 5. Every running node's clock moves forward one tick.
         for i in 0..self.nodes.len() {
+            if !self.up[i] {
+                continue;
+            }
             self.nodes[i].tick();
             self.collect(i);
         }
@@ -246,23 +364,202 @@ impl Sim {
         self.now += 1;
     }
 
-    /// Put a node's outgoing messages on the network, and check what it applied.
+    fn deliver(&mut self, msg: NetMsg) {
+        self.fingerprint(&msg);
+        match msg {
+            NetMsg::Raft(env) => {
+                let (from, to) = ((env.from - 1) as usize, (env.to - 1) as usize);
+                if self.group[from] != self.group[to] || !self.up[to] {
+                    return; // Cut off by the partition, or the node is down.
+                }
+                self.delivered += 1;
+                self.nodes[to].step(env);
+                self.collect(to);
+                self.observe();
+            }
+            NetMsg::Request { client, req, node, cmd } => {
+                if !self.up[(node - 1) as usize] {
+                    return;
+                }
+                self.delivered += 1;
+                self.handle_request((node - 1) as usize, client, req, cmd);
+            }
+            NetMsg::Response { client, req, from, reply } => {
+                self.delivered += 1;
+                self.handle_response(client as usize, req, from, reply);
+            }
+        }
+    }
+
+    // ----- Crashes ----------------------------------------------------------
+
+    /// The node loses everything in memory (including which clients it owed an
+    /// answer). Its disk survives.
+    fn crash(&mut self, i: usize) {
+        self.up[i] = false;
+        self.crashes += 1;
+        self.pending[i].clear();
+        self.restart_at[i] = self.now + self.rng.gen_range(10..=400);
+        let (id, back) = (self.nodes[i].id(), self.restart_at[i]);
+        self.log(|| format!("node {id} CRASHED (back at t={back})"));
+    }
+
+    /// Start the node again from what's on its disk. It rebuilds its key-value
+    /// map by re-applying entries as it learns they're committed.
+    fn restart(&mut self, i: usize) {
+        self.configs[i].seed = self.rng.gen();
+        self.nodes[i] = RaftNode::new(self.configs[i].clone(), Box::new(self.disks[i].clone()));
+        self.up[i] = true;
+        self.restart_at[i] = u64::MAX;
+        self.node_applied[i] = 0;
+        self.last_role[i] = (self.nodes[i].role(), self.nodes[i].term());
+        let (id, term) = (self.nodes[i].id(), self.nodes[i].term());
+        self.log(|| format!("node {id} restarted from disk (term {term})"));
+    }
+
+    // ----- The server side: what a node does with a client request -------
+
+    fn handle_request(&mut self, i: usize, client: ClientId, req: u64, cmd: Command) {
+        let id = self.nodes[i].id();
+        if self.cfg.bugs.stale_reads {
+            if let Command::Get { key } = &cmd {
+                let value = self.nodes[i].kv().get(key).cloned();
+                return self.respond(client, req, id, Reply::Done(value));
+            }
+        }
+        match self.nodes[i].propose(client, req, cmd) {
+            Some((index, term)) => {
+                self.proposals += 1;
+                self.pending[i].insert(index, (term, client, req));
+                self.collect(i);
+            }
+            None => {
+                let hint = self.nodes[i].leader();
+                self.respond(client, req, id, Reply::NotLeader(hint));
+            }
+        }
+    }
+
+    fn respond(&mut self, client: ClientId, req: u64, from: NodeId, reply: Reply) {
+        self.send(NetMsg::Response { client, req, from, reply });
+    }
+
+    // ----- The client side ------------------------------------------------
+
+    fn client_tick(&mut self, c: usize) {
+        // Clients go quiet for the last stretch of the run so the cluster can
+        // finish copying their final requests before the end-of-run checks.
+        // (They still retry the request they're waiting on.)
+        let quiet = self.now + QUIET_TICKS >= self.cfg.chaos_ticks + self.cfg.calm_ticks;
+        match self.clients[c].state {
+            ClientState::Idle { until } if until <= self.now && !quiet => self.client_start(c),
+            ClientState::Waiting { deadline, req, .. } if deadline <= self.now => {
+                // No answer in time, or told to wait. Send the same request again
+                // (same number) to another node. If an earlier copy already ran,
+                // the store recognises the number and won't run it twice.
+                let id = self.clients[c].id;
+                self.log(|| format!("client {id} retries request {req}"));
+                self.client_resend(c);
+            }
+            _ => {}
+        }
+    }
+
+    /// Start a new operation.
+    fn client_start(&mut self, c: usize) {
+        let key = format!("k{}", self.rng.gen_range(0..self.cfg.keys));
+        let id = self.clients[c].id;
+        let (kind, cmd) = match self.rng.gen_range(0..10) {
+            0..=3 => {
+                // Unique values make the history much easier to check.
+                let value = format!("c{id}-{}", self.clients[c].next_req);
+                (OpKind::Put(value.clone()), Command::Put { key: key.clone(), value })
+            }
+            4..=7 => (OpKind::Get, Command::Get { key: key.clone() }),
+            _ => (OpKind::Delete, Command::Delete { key: key.clone() }),
+        };
+        self.events += 1;
+        let op = self.history.len();
+        self.history.push(Op { client: id, key, kind, call: self.events, ret: None, output: None });
+        let client = &mut self.clients[c];
+        let req = client.next_req;
+        client.next_req += 1;
+        client.cmd = Some(cmd);
+        client.state = ClientState::Waiting { req, op, deadline: 0 };
+        self.client_resend(c);
+    }
+
+    /// Send (or re-send) the operation this client is waiting on.
+    fn client_resend(&mut self, c: usize) {
+        let ClientState::Waiting { req, op, .. } = self.clients[c].state else { return };
+        if self.clients[c].sent_once {
+            self.retries += 1;
+        }
+        let client = &mut self.clients[c];
+        client.sent_once = true;
+        client.state = ClientState::Waiting { req, op, deadline: self.now + self.cfg.client_timeout };
+        let (id, node, cmd) = (client.id, client.target, client.cmd.clone().expect("a command"));
+        self.send(NetMsg::Request { client: id, req, node, cmd });
+    }
+
+    fn handle_response(&mut self, c: usize, req: u64, from: NodeId, reply: Reply) {
+        let ClientState::Waiting { req: waiting, op, .. } = self.clients[c].state else { return };
+        if waiting != req {
+            return; // A late answer to an operation that's already finished.
+        }
+        match reply {
+            Reply::Done(output) => {
+                self.events += 1;
+                self.history[op].ret = Some(self.events);
+                self.history[op].output = output;
+                let pause = self.rng.gen_range(0..=5);
+                let client = &mut self.clients[c];
+                client.target = from;
+                client.cmd = None;
+                client.sent_once = false;
+                client.state = ClientState::Idle { until: self.now + pause };
+            }
+            Reply::NotLeader(hint) => {
+                // This copy wasn't accepted, but another copy of the same request
+                // might have been, so the op stays open. Retry where we're told
+                // the leader is, or, if nobody knows, somewhere else shortly.
+                match hint {
+                    Some(leader) => {
+                        self.clients[c].target = leader;
+                        self.client_resend(c);
+                    }
+                    None => {
+                        self.clients[c].target = self.rng.gen_range(1..=self.cfg.nodes as NodeId);
+                        self.clients[c].state = ClientState::Waiting { req, op, deadline: self.now + 5 };
+                    }
+                }
+            }
+        }
+    }
+    // ----- The network ----------------------------------------------------
+
+    fn send(&mut self, msg: NetMsg) {
+        let lossy = !self.calm();
+        if lossy && self.rng.gen_bool(self.cfg.drop_rate) {
+            return;
+        }
+        let copies = if lossy && self.rng.gen_bool(self.cfg.duplicate_rate) { 2 } else { 1 };
+        // Raft only promises progress when messages arrive much faster than
+        // the election timeout (15+ ticks). Chaos ignores that on purpose;
+        // calm is a healthy network, with fast messages.
+        let (lo, hi) = if lossy { (self.cfg.min_delay, self.cfg.max_delay) } else { (1, 3) };
+        for _ in 0..copies {
+            let at = self.now + self.rng.gen_range(lo..=hi);
+            self.in_flight.insert((at, self.next_seq), msg.clone());
+            self.next_seq += 1;
+        }
+    }
+
+    /// Put a node's outgoing messages on the network, check what it applied,
+    /// and answer the clients whose commands it applied.
     fn collect(&mut self, i: usize) {
         for env in self.nodes[i].take_messages() {
-            let lossy = !self.calm();
-            if lossy && self.rng.gen_bool(self.cfg.drop_rate) {
-                continue;
-            }
-            let copies = if lossy && self.rng.gen_bool(self.cfg.duplicate_rate) { 2 } else { 1 };
-            // Raft only promises progress when messages arrive much faster than
-            // the election timeout (15+ ticks). Chaos ignores that on purpose;
-            // calm is a healthy network, with fast messages.
-            let (lo, hi) = if lossy { (self.cfg.min_delay, self.cfg.max_delay) } else { (1, 3) };
-            for _ in 0..copies {
-                let at = self.now + self.rng.gen_range(lo..=hi);
-                self.in_flight.insert((at, self.next_seq), env.clone());
-                self.next_seq += 1;
-            }
+            self.send(NetMsg::Raft(env));
         }
         for a in self.nodes[i].take_applied() {
             let id = self.nodes[i].id();
@@ -276,7 +573,7 @@ impl Sim {
             self.node_applied[i] = a.index;
             match self.applied_log.get(&a.index) {
                 None => {
-                    self.applied_log.insert(a.index, (a.term, a.payload, id));
+                    self.applied_log.insert(a.index, (a.term, a.payload.clone(), id));
                 }
                 Some((term, payload, first)) => {
                     if (*term, payload) != (a.term, &a.payload) {
@@ -289,8 +586,17 @@ impl Sim {
                     }
                 }
             }
+            // Answer the client, but only if this is the entry its command went
+            // into. A different term here means another leader overwrote it.
+            if let Some((term, client, req)) = self.pending[i].remove(&a.index) {
+                if term == a.term {
+                    self.respond(client, req, id, Reply::Done(a.result));
+                }
+            }
         }
     }
+
+    // ----- Checks ---------------------------------------------------------
 
     /// Check election safety after every event: at most one leader per term.
     fn observe(&mut self) {
@@ -298,6 +604,9 @@ impl Sim {
             return; // Report only the first broken rule.
         }
         for i in 0..self.nodes.len() {
+            if !self.up[i] {
+                continue;
+            }
             let (id, role, term) = (self.nodes[i].id(), self.nodes[i].role(), self.nodes[i].term());
             if self.last_role[i] != (role, term) {
                 self.last_role[i] = (role, term);
@@ -362,19 +671,60 @@ impl Sim {
         self.violations.is_empty().then_some(leader)
     }
 
+    /// Feed what the clients saw to the linearizability checker.
+    fn check_history(&mut self) -> Option<bool> {
+        match linearizability::check(&self.history, CHECK_BUDGET) {
+            Outcome::Linearizable => Some(true),
+            Outcome::Unknown { key } => {
+                self.log(|| format!("linearizability check of key {key} ran out of budget"));
+                None
+            }
+            Outcome::Violation { key, ops } => {
+                if self.cfg.verbose {
+                    println!("history of key {key} (call, return, client, op, answer):");
+                    for op in &ops {
+                        let ret = op.ret.map_or("never".to_string(), |r| r.to_string());
+                        println!(
+                            "  {:>6} {:>6}  client {}  {:?} -> {:?}",
+                            op.call, ret, op.client, op.kind, op.output
+                        );
+                    }
+                }
+                self.violate(format!(
+                    "not linearizable: the {} operations on key {key} can't be put in any valid order",
+                    ops.len()
+                ));
+                Some(false)
+            }
+        }
+    }
+
     fn violate(&mut self, msg: String) {
         self.log(|| format!("VIOLATION: {msg}"));
         self.violations.push(msg);
     }
 
-    fn fingerprint(&mut self, env: &Envelope) {
-        let kind = match &env.msg {
-            Message::RequestVote { .. } => 1,
-            Message::RequestVoteResponse { granted } => 2 + *granted as u64,
-            Message::AppendEntries { entries, .. } => 4 + 16 * entries.len() as u64,
-            Message::AppendEntriesResponse { match_index, .. } => 5 + 16 * match_index,
+    fn fingerprint(&mut self, msg: &NetMsg) {
+        let parts = match msg {
+            NetMsg::Raft(env) => {
+                let kind = match &env.msg {
+                    Message::RequestVote { .. } => 1,
+                    Message::RequestVoteResponse { granted } => 2 + *granted as u64,
+                    Message::AppendEntries { entries, .. } => 4 + 16 * entries.len() as u64,
+                    Message::AppendEntriesResponse { match_index, .. } => 5 + 16 * match_index,
+                };
+                [env.from, env.to, env.term, kind]
+            }
+            NetMsg::Request { client, req, node, .. } => [100 + client, *node, *req, 6],
+            NetMsg::Response { client, req, from, reply } => {
+                let kind = match reply {
+                    Reply::Done(_) => 7,
+                    Reply::NotLeader(_) => 8,
+                };
+                [100 + client, *from, *req, kind]
+            }
         };
-        for v in [self.now, env.from, env.to, env.term, kind] {
+        for v in std::iter::once(self.now).chain(parts) {
             self.trace_hash = (self.trace_hash ^ v).wrapping_mul(0x0100_0000_01b3);
         }
     }

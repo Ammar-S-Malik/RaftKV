@@ -6,6 +6,7 @@
 //!     raftkv-sim --seed 42 --verbose  replay one seed and print what happened
 //!     raftkv-sim --bug-vote-twice     turn on a deliberate bug to watch it get caught
 //!     raftkv-sim --bug-skip-log-check another deliberate bug: followers accept mismatched logs
+//!     raftkv-sim --bug-stale-reads    another: any node answers reads from its own copy
 
 use raftkv::raft::Bugs;
 use raftkv::sim::{run_seeds, Sim, SimConfig};
@@ -13,7 +14,7 @@ use raftkv::sim::{run_seeds, Sim, SimConfig};
 fn usage() -> ! {
     eprintln!(
         "usage: raftkv-sim [--seeds N] [--start S] [--seed S [--verbose]] \
-         [--bug-vote-twice] [--bug-skip-log-check]"
+         [--bug-vote-twice] [--bug-skip-log-check] [--bug-stale-reads]"
     );
     std::process::exit(2);
 }
@@ -31,6 +32,7 @@ fn main() {
             "--verbose" | "-v" => verbose = true,
             "--bug-vote-twice" => bugs.vote_twice = true,
             "--bug-skip-log-check" => bugs.skip_log_check = true,
+            "--bug-stale-reads" => bugs.stale_reads = true,
             _ => usage(),
         }
     }
@@ -63,6 +65,18 @@ fn main() {
             r.messages_delivered,
             r.trace_hash
         );
+        println!(
+            "{} crashes; {} client operations answered, {} never answered, {} retries; linearizable: {}",
+            r.crashes,
+            r.ops_ok,
+            r.ops_unknown,
+            r.retries,
+            match r.linearizable {
+                Some(true) => "yes",
+                Some(false) => "NO",
+                None => "unknown (history too large)",
+            }
+        );
         if r.passed() {
             println!("PASS");
         } else {
@@ -80,12 +94,22 @@ fn main() {
     let terms: usize = reports.iter().map(|r| r.terms_with_leader).sum();
     let committed: u64 = reports.iter().map(|r| r.committed).sum();
     let applies: u64 = reports.iter().map(|r| r.applies_checked).sum();
+    let ops: u64 = reports.iter().map(|r| r.ops_ok + r.ops_unknown).sum();
+    let unknown: u64 = reports.iter().map(|r| r.ops_unknown).sum();
+    let crashes: u64 = reports.iter().map(|r| r.crashes).sum();
+    let unchecked = reports.iter().filter(|r| r.linearizable.is_none()).count();
     println!(
-        "{seeds} seeds in {:.1}s: {} passed, {} failed; {terms} elected terms, \
-         {committed} entries committed, {applies} applies checked",
+        "{seeds} seeds in {:.1}s: {} passed, {} failed",
         t.elapsed().as_secs_f64(),
         reports.len() - failed.len(),
         failed.len()
+    );
+    println!(
+        "  {terms} elected terms, {committed} entries committed, {applies} applies checked, {crashes} crashes"
+    );
+    println!(
+        "  {ops} client operations checked for linearizability ({unknown} never answered), \
+         {unchecked} histories too large to check"
     );
     for r in failed.iter().take(20) {
         println!("  seed {}: {}", r.seed, r.violations.join("; "));

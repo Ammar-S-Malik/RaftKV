@@ -26,7 +26,9 @@ pub enum Payload {
     /// Written by every new leader at the start of its term. Committing it also
     /// commits everything before it, from earlier terms.
     Noop,
-    Cmd(Command),
+    /// A client's command. client and seq identify the request so a repeat
+    /// of it is answered without running it twice.
+    Cmd { client: u64, seq: u64, cmd: Command },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +92,9 @@ pub struct Bugs {
     /// Accept entries without checking that the follower's log matches the
     /// leader's at `prev_log_index`.
     pub skip_log_check: bool,
+    /// Answer reads straight from whichever node gets them, without going
+    /// through the log. (Used by the server layer, not by `RaftNode` itself.)
+    pub stale_reads: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -257,11 +262,12 @@ impl RaftNode {
     /// Ask the cluster to run a command. Only the leader accepts proposals.
     /// Returns where the command landed in the log; it takes effect once
     /// that entry is committed and shows up in `take_applied()`.
-    pub fn propose(&mut self, cmd: Command) -> Option<(Index, Term)> {
+    /// `client` and `seq` identify the request (see `KvStore::apply_once`).
+    pub fn propose(&mut self, client: u64, seq: u64, cmd: Command) -> Option<(Index, Term)> {
         if self.role != Role::Leader {
             return None;
         }
-        let index = self.append_own(Payload::Cmd(cmd));
+        let index = self.append_own(Payload::Cmd { client, seq, cmd });
         Some((index, self.hs.term))
     }
 
@@ -579,7 +585,7 @@ impl RaftNode {
             let index = self.last_applied + 1;
             let Some(entry) = self.entry(index).cloned() else { break };
             let result = match &entry.payload {
-                Payload::Cmd(cmd) => self.kv.apply(cmd),
+                Payload::Cmd { client, seq, cmd } => self.kv.apply_once(*client, *seq, cmd),
                 Payload::Noop => None,
             };
             self.last_applied = index;
@@ -641,9 +647,9 @@ mod tests {
             n.tick();
         }
         assert_eq!(n.role(), Role::Leader);
-        n.propose(put("a", "1")).unwrap();
+        n.propose(9, 0, put("a", "1")).unwrap();
         let applied = n.take_applied();
-        assert_eq!(applied.last().unwrap().payload, Payload::Cmd(put("a", "1")));
+        assert_eq!(applied.last().unwrap().payload, Payload::Cmd { client: 9, seq: 0, cmd: put("a", "1") });
         assert_eq!(n.kv().get("a").map(String::as_str), Some("1"));
     }
 
@@ -682,7 +688,7 @@ mod tests {
         run(&mut nodes, 100);
         let l = leader(&nodes);
         for i in 0..100 {
-            nodes[l].propose(put(&format!("k{}", i % 7), &format!("v{i}"))).unwrap();
+            nodes[l].propose(9, i, put(&format!("k{}", i % 7), &format!("v{i}"))).unwrap();
         }
         let msgs = nodes[l].take_messages();
         deliver(&mut nodes, msgs);
@@ -719,7 +725,7 @@ mod tests {
     #[test]
     fn conflicting_uncommitted_entries_are_replaced() {
         let mut n = node(2, 3);
-        let e = |index, term, v: &str| Entry { index, term, payload: Payload::Cmd(put("k", v)) };
+        let e = |index, term, v: &str| Entry { index, term, payload: Payload::Cmd { client: 9, seq: index, cmd: put("k", v) } };
         let ae = |term, prev_log_index, prev_log_term, entries, leader_commit| Envelope {
             from: 1,
             to: 2,
@@ -745,7 +751,7 @@ mod tests {
         let l = leader(&nodes);
         let f = (l + 1) % 3;
         for i in 0..50 {
-            nodes[l].propose(put(&format!("k{i}"), "x")).unwrap();
+            nodes[l].propose(9, i, put(&format!("k{i}"), "x")).unwrap();
         }
         let msgs = nodes[l].take_messages();
         deliver(&mut nodes, msgs);
