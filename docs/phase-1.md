@@ -1,6 +1,6 @@
 # Phase 1: A single-node store that survives crashes
 
-**Done when:** it survives `kill -9` without losing acknowledged writes. ✅
+**Done when:** it survives `kill -9` without losing acknowledged writes.
 
 ## Like you're 5
 

@@ -1,6 +1,6 @@
 # Phase 3: Log replication and commit
 
-**Done when:** every node applies the same commands in the same order, under message loss. ✅
+**Done when:** every node applies the same commands in the same order, under message loss.
 
 ## Like you're 5
 

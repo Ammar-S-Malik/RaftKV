@@ -1,6 +1,6 @@
 # Phase 2: Leader election, tested in a simulator
 
-**Done when:** exactly one leader per term, across 10,000 random seeds. ✅
+**Done when:** exactly one leader per term, across 10,000 random seeds.
 
 ## Like you're 5
 
