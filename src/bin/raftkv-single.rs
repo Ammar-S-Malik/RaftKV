@@ -122,7 +122,13 @@ async fn handle_connection(
         let resp = match serde_json::from_str::<Request>(&line) {
             Err(e) => Response::Error(format!("bad request: {e}")),
             Ok(req) => {
-                let cmd = req.into_command();
+                let Some(cmd) = req.into_command() else {
+                    let resp = Response::Error("status is only available on cluster nodes".into());
+                    let mut out = serde_json::to_string(&resp)?;
+                    out.push('\n');
+                    write_half.write_all(out.as_bytes()).await?;
+                    continue;
+                };
                 if cmd.is_read() {
                     // Reads go straight to memory: the map only ever holds
                     // writes that are already durable.
