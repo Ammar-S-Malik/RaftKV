@@ -29,7 +29,7 @@ fn main() {
     }
     let make = |seed| {
         let mut c = SimConfig::random(seed);
-        c.bug_vote_twice = bug;
+        c.bugs.vote_twice = bug;
         c
     };
 

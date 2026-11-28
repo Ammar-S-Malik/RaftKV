@@ -47,7 +47,7 @@ fn same_seed_replays_identically() {
 fn checker_catches_double_voting_bug() {
     let reports = run_seeds(0..200, |seed| {
         let mut c = SimConfig::random(seed);
-        c.bug_vote_twice = true;
+        c.bugs.vote_twice = true;
         c
     });
     let caught = reports.iter().filter(|r| r.violations.iter().any(|v| v.contains("two leaders"))).count();

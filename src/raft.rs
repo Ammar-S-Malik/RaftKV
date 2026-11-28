@@ -6,21 +6,25 @@
 //! runs inside the deterministic simulator (Phases 2 to 4) and the real TCP
 //! cluster (Phase 5).
 
-use crate::kv::Command;
+use crate::kv::{Command, KvStore};
 use crate::storage::{Disk, HardState};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub type NodeId = u64;
 pub type Term = u64;
 pub type Index = u64;
 
+/// Most entries a leader puts in one AppendEntries message.
+const MAX_BATCH: usize = 64;
+
 /// What a log entry carries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Payload {
-    /// Written by every new leader at the start of its term.
+    /// Written by every new leader at the start of its term. Committing it also
+    /// commits everything before it, from earlier terms.
     Noop,
     Cmd(Command),
 }
@@ -38,14 +42,16 @@ pub enum Message {
     /// "Please vote for me." Sent by a candidate.
     RequestVote { last_log_index: Index, last_log_term: Term },
     RequestVoteResponse { granted: bool },
-    /// New log entries from the leader. With no entries, it's a heartbeat:
-    /// "I'm still the leader, don't start an election."
+    /// "Here are log entries that come after (prev_log_index, prev_log_term)."
+    /// With no entries, it's a heartbeat: "I'm still the leader."
     AppendEntries {
         prev_log_index: Index,
         prev_log_term: Term,
         entries: Vec<Entry>,
         leader_commit: Index,
     },
+    /// On success, `match_index` is the last index the follower now shares
+    /// with the leader. On failure, it's a hint about where to retry from.
     AppendEntriesResponse { success: bool, match_index: Index },
 }
 
@@ -65,6 +71,27 @@ pub enum Role {
     Leader,
 }
 
+/// A committed entry that this node has just applied to its key-value map.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Applied {
+    pub index: Index,
+    pub term: Term,
+    pub payload: Payload,
+    /// What the map returned (see `KvStore::apply`). `None` for a `Noop`.
+    pub result: Option<String>,
+}
+
+/// Deliberate bugs, for proving that the simulator's checks catch real
+/// safety violations. TESTING ONLY: all are off by default.
+#[derive(Clone, Debug, Default)]
+pub struct Bugs {
+    /// Break the one-vote-per-term rule.
+    pub vote_twice: bool,
+    /// Accept entries without checking that the follower's log matches the
+    /// leader's at `prev_log_index`.
+    pub skip_log_check: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub id: NodeId,
@@ -77,16 +104,21 @@ pub struct Config {
     pub heartbeat_interval: u64,
     /// Seed for this node's random election timeouts.
     pub seed: u64,
-    /// TESTING ONLY. Breaks the one-vote-per-term rule, so the simulator's
-    /// checks can be shown to catch a real safety bug. Never set in production.
-    pub bug_vote_twice: bool,
+    pub bugs: Bugs,
 }
 
 impl Config {
     /// Defaults assume one tick is about 10 ms: elections after 150 to 300 ms
     /// of silence, heartbeats every 50 ms.
     pub fn new(id: NodeId, nodes: Vec<NodeId>, seed: u64) -> Self {
-        Config { id, nodes, election_timeout: (15, 30), heartbeat_interval: 5, seed, bug_vote_twice: false }
+        Config {
+            id,
+            nodes,
+            election_timeout: (15, 30),
+            heartbeat_interval: 5,
+            seed,
+            bugs: Bugs::default(),
+        }
     }
 }
 
@@ -96,20 +128,38 @@ pub struct RaftNode {
     peers: Vec<NodeId>,
     disk: Box<dyn Disk + Send>,
     hs: HardState,
+    /// The log. `log[i]` holds the entry with index `i + 1`.
     log: Vec<Entry>,
     role: Role,
     leader: Option<NodeId>,
+    /// Highest index known to be stored on a majority. Never goes backwards.
     commit_index: Index,
+    /// Highest index applied to `kv`. Always <= `commit_index`.
+    last_applied: Index,
+    kv: KvStore,
     election_elapsed: u64,
     election_deadline: u64,
     heartbeat_elapsed: u64,
     votes: BTreeSet<NodeId>,
+    // Leader only, reset on every election win:
+    /// Next index to send to each follower.
+    next_index: BTreeMap<NodeId, Index>,
+    /// Highest index known to be on each follower.
+    match_index: BTreeMap<NodeId, Index>,
+    /// Highest index already sent to each follower (lets new entries stream
+    /// out without resending everything that's still in flight).
+    sent_index: BTreeMap<NodeId, Index>,
+    /// New entries were proposed and need to go out.
+    pending_broadcast: bool,
     rng: ChaCha8Rng,
     outbox: Vec<Envelope>,
+    applied: Vec<Applied>,
 }
 
 impl RaftNode {
     /// Start a node (or restart it after a crash) from whatever is on its disk.
+    /// The key-value map is rebuilt by re-applying entries as they're
+    /// (re)learned to be committed.
     pub fn new(cfg: Config, mut disk: Box<dyn Disk + Send>) -> Self {
         let (hs, log) = disk.load();
         let peers = cfg.nodes.iter().copied().filter(|&n| n != cfg.id).collect();
@@ -123,12 +173,19 @@ impl RaftNode {
             role: Role::Follower,
             leader: None,
             commit_index: 0,
+            last_applied: 0,
+            kv: KvStore::new(),
             election_elapsed: 0,
             election_deadline: 0,
             heartbeat_elapsed: 0,
             votes: BTreeSet::new(),
+            next_index: BTreeMap::new(),
+            match_index: BTreeMap::new(),
+            sent_index: BTreeMap::new(),
+            pending_broadcast: false,
             rng,
             outbox: Vec::new(),
+            applied: Vec::new(),
         };
         node.reset_election_timer();
         node
@@ -159,6 +216,14 @@ impl RaftNode {
         self.commit_index
     }
 
+    pub fn last_applied(&self) -> Index {
+        self.last_applied
+    }
+
+    pub fn kv(&self) -> &KvStore {
+        &self.kv
+    }
+
     pub fn last_index(&self) -> Index {
         self.log.last().map_or(0, |e| e.index)
     }
@@ -167,18 +232,59 @@ impl RaftNode {
         self.log.last().map_or(0, |e| e.term)
     }
 
+    pub fn entry(&self, index: Index) -> Option<&Entry> {
+        if index == 0 {
+            return None;
+        }
+        self.log.get((index - 1) as usize)
+    }
+
+    /// The term of the entry at `index`, or `None` if we don't have it.
+    /// Index 0 is the empty start of every log, with term 0.
+    fn term_at(&self, index: Index) -> Option<Term> {
+        if index == 0 {
+            Some(0)
+        } else {
+            self.entry(index).map(|e| e.term)
+        }
+    }
+
     /// How many votes (or copies) make a majority.
     fn quorum(&self) -> usize {
         self.cfg.nodes.len() / 2 + 1
     }
 
-    /// Messages this node wants to send. Its disk is synced first, so nothing
+    /// Ask the cluster to run a command. Only the leader accepts proposals.
+    /// Returns where the command landed in the log; it takes effect once
+    /// that entry is committed and shows up in `take_applied()`.
+    pub fn propose(&mut self, cmd: Command) -> Option<(Index, Term)> {
+        if self.role != Role::Leader {
+            return None;
+        }
+        let index = self.append_own(Payload::Cmd(cmd));
+        Some((index, self.hs.term))
+    }
+
+    /// Messages this node wants to send. The disk is synced first, so nothing
     /// leaves the node before the state it depends on is durable.
     pub fn take_messages(&mut self) -> Vec<Envelope> {
+        if self.pending_broadcast {
+            self.pending_broadcast = false;
+            if self.role == Role::Leader {
+                for p in self.peers.clone() {
+                    self.send_new_entries(p);
+                }
+            }
+        }
         if !self.outbox.is_empty() {
             self.disk.sync();
         }
         std::mem::take(&mut self.outbox)
+    }
+
+    /// Entries committed and applied since the last call, in log order.
+    pub fn take_applied(&mut self) -> Vec<Applied> {
+        std::mem::take(&mut self.applied)
     }
 
     /// Advance this node's clock by one tick.
@@ -188,7 +294,7 @@ impl RaftNode {
                 self.heartbeat_elapsed += 1;
                 if self.heartbeat_elapsed >= self.cfg.heartbeat_interval {
                     self.heartbeat_elapsed = 0;
-                    self.broadcast_heartbeat();
+                    self.broadcast_append();
                 }
             }
             Role::Follower | Role::Candidate => {
@@ -240,12 +346,15 @@ impl RaftNode {
                     }
                 }
             }
-            Message::AppendEntries { .. } => self.handle_append_entries(env.from),
-            Message::AppendEntriesResponse { .. } => {
-                // Used for log replication (Phase 3).
+            Message::AppendEntries { prev_log_index, prev_log_term, entries, leader_commit } => self
+                .handle_append_entries(env.from, prev_log_index, prev_log_term, entries, leader_commit),
+            Message::AppendEntriesResponse { success, match_index } => {
+                self.handle_append_response(env.from, success, match_index)
             }
         }
     }
+
+    // ----- Elections ------------------------------------------------------
 
     /// Nobody has heard from a leader in a while: stand for election.
     fn campaign(&mut self) {
@@ -275,7 +384,7 @@ impl RaftNode {
         // (its first request or our first answer may have been lost).
         let vote_ok = match self.hs.voted_for {
             None => true,
-            Some(c) => c == candidate || self.cfg.bug_vote_twice,
+            Some(c) => c == candidate || self.cfg.bugs.vote_twice,
         };
         let granted = log_ok && vote_ok;
         if granted {
@@ -286,16 +395,6 @@ impl RaftNode {
             self.reset_election_timer();
         }
         self.send(candidate, Message::RequestVoteResponse { granted });
-    }
-
-    fn handle_append_entries(&mut self, leader: NodeId) {
-        // Same term as ours, so the sender is the one leader of this term.
-        // A candidate that hears from it has lost the election.
-        self.role = Role::Follower;
-        self.leader = Some(leader);
-        self.reset_election_timer();
-        let match_index = self.last_index();
-        self.send(leader, Message::AppendEntriesResponse { success: true, match_index });
     }
 
     fn become_follower(&mut self, term: Term, leader: Option<NodeId>) {
@@ -313,28 +412,179 @@ impl RaftNode {
         self.role = Role::Leader;
         self.leader = Some(self.cfg.id);
         self.heartbeat_elapsed = 0;
-        self.broadcast_heartbeat();
-    }
-
-    fn broadcast_heartbeat(&mut self) {
-        let (prev_log_index, prev_log_term) = (self.last_index(), self.last_term());
-        for p in self.peers.clone() {
-            self.send(
-                p,
-                Message::AppendEntries {
-                    prev_log_index,
-                    prev_log_term,
-                    entries: Vec::new(),
-                    leader_commit: self.commit_index,
-                },
-            );
+        let last = self.last_index();
+        for &p in &self.peers {
+            self.next_index.insert(p, last + 1);
+            self.match_index.insert(p, 0);
+            self.sent_index.insert(p, last);
         }
+        // A leader can only count copies of entries from its own term to decide
+        // what's committed, so it starts its term by writing one.
+        self.append_own(Payload::Noop);
+        self.broadcast_append();
     }
 
     fn reset_election_timer(&mut self) {
         let (lo, hi) = self.cfg.election_timeout;
         self.election_elapsed = 0;
         self.election_deadline = self.rng.gen_range(lo..=hi);
+    }
+
+    // ----- Replication (leader side) -------------------------------------
+
+    /// Append an entry to the leader's own log.
+    fn append_own(&mut self, payload: Payload) -> Index {
+        let entry = Entry { index: self.last_index() + 1, term: self.hs.term, payload };
+        self.disk.append_entries(std::slice::from_ref(&entry));
+        self.log.push(entry);
+        self.pending_broadcast = true;
+        self.maybe_commit(); // A one-node cluster commits on its own.
+        self.last_index()
+    }
+
+    /// Heartbeat: send every follower everything from where it's known to be.
+    /// This also re-sends anything that was lost.
+    fn broadcast_append(&mut self) {
+        for p in self.peers.clone() {
+            let from = self.next_index[&p];
+            self.send_append(p, from);
+        }
+    }
+
+    /// Stream entries this follower hasn't been sent yet.
+    fn send_new_entries(&mut self, peer: NodeId) {
+        let from = self.sent_index[&peer] + 1;
+        if from <= self.last_index() {
+            self.send_append(peer, from);
+        }
+    }
+
+    /// Send `peer` up to MAX_BATCH entries starting at index `from`.
+    fn send_append(&mut self, peer: NodeId, from: Index) {
+        let prev_log_index = from - 1;
+        let prev_log_term = self.term_at(prev_log_index).expect("leader has its own log");
+        let entries: Vec<Entry> =
+            self.log.iter().skip(prev_log_index as usize).take(MAX_BATCH).cloned().collect();
+        let sent = prev_log_index + entries.len() as Index;
+        let s = self.sent_index.entry(peer).or_insert(0);
+        *s = (*s).max(sent);
+        let leader_commit = self.commit_index;
+        self.send(peer, Message::AppendEntries { prev_log_index, prev_log_term, entries, leader_commit });
+    }
+
+    fn handle_append_response(&mut self, peer: NodeId, success: bool, match_index: Index) {
+        if self.role != Role::Leader {
+            return;
+        }
+        if success {
+            let m = self.match_index.entry(peer).or_insert(0);
+            *m = (*m).max(match_index);
+            let m = *m;
+            self.next_index.insert(peer, m + 1);
+            if self.sent_index[&peer] < m {
+                self.sent_index.insert(peer, m);
+            }
+            self.maybe_commit();
+            self.send_new_entries(peer);
+        } else {
+            // The follower's log doesn't match ours at the point we tried.
+            // Back up (using its hint) and try again from there.
+            let floor = self.match_index[&peer] + 1;
+            let next = self.next_index[&peer].saturating_sub(1).min(match_index + 1).max(floor).max(1);
+            self.next_index.insert(peer, next);
+            self.sent_index.insert(peer, next - 1);
+            self.send_append(peer, next);
+        }
+    }
+
+    /// Commit the highest entry from this term that a majority has stored.
+    fn maybe_commit(&mut self) {
+        if self.role != Role::Leader {
+            return;
+        }
+        let mut n = self.last_index();
+        while n > self.commit_index {
+            // Entries from earlier terms are never committed by counting copies
+            // (that's unsafe, see Figure 8 of the Raft paper). They're committed
+            // indirectly when an entry from this term after them is.
+            if self.term_at(n) != Some(self.hs.term) {
+                break;
+            }
+            let copies = 1 + self.match_index.values().filter(|&&m| m >= n).count();
+            if copies >= self.quorum() {
+                self.commit_index = n;
+                self.apply_committed();
+                return;
+            }
+            n -= 1;
+        }
+    }
+
+    // ----- Replication (follower side) -----------------------------------
+
+    fn handle_append_entries(
+        &mut self,
+        leader: NodeId,
+        prev_log_index: Index,
+        prev_log_term: Term,
+        entries: Vec<Entry>,
+        leader_commit: Index,
+    ) {
+        // Same term as ours, so the sender is the one leader of this term.
+        // A candidate that hears from it has lost the election.
+        self.role = Role::Follower;
+        self.leader = Some(leader);
+        self.reset_election_timer();
+
+        // Consistency check: we must already have the entry just before the
+        // new ones, with the same term. If logs match at one index, they match
+        // at every index before it too (the Log Matching property).
+        if prev_log_index > self.last_index() {
+            let hint = self.last_index();
+            return self.send(leader, Message::AppendEntriesResponse { success: false, match_index: hint });
+        }
+        let our_term = self.term_at(prev_log_index);
+        if our_term != Some(prev_log_term) && !self.cfg.bugs.skip_log_check {
+            // Skip back over every entry from the conflicting term at once.
+            let conflict = our_term.unwrap_or(0);
+            let mut first = prev_log_index;
+            while first > 1 && self.term_at(first - 1) == Some(conflict) {
+                first -= 1;
+            }
+            let hint = (first - 1).max(self.commit_index.min(prev_log_index - 1));
+            return self.send(leader, Message::AppendEntriesResponse { success: false, match_index: hint });
+        }
+
+        // Skip entries we already have. At the first one we don't (or that
+        // conflicts), drop our entry there and everything after, then append.
+        let skip = entries.iter().take_while(|e| self.term_at(e.index) == Some(e.term)).count();
+        let new = &entries[skip..];
+        if let Some(first) = new.first() {
+            self.log.truncate((first.index - 1) as usize);
+            self.log.extend_from_slice(new);
+            self.disk.append_entries(new);
+        }
+
+        let last_new = prev_log_index + entries.len() as Index;
+        if leader_commit > self.commit_index {
+            self.commit_index = leader_commit.min(last_new).max(self.commit_index);
+            self.apply_committed();
+        }
+        self.send(leader, Message::AppendEntriesResponse { success: true, match_index: last_new });
+    }
+
+    /// Feed newly committed entries into the key-value map, in order.
+    fn apply_committed(&mut self) {
+        while self.last_applied < self.commit_index {
+            let index = self.last_applied + 1;
+            let Some(entry) = self.entry(index).cloned() else { break };
+            let result = match &entry.payload {
+                Payload::Cmd(cmd) => self.kv.apply(cmd),
+                Payload::Noop => None,
+            };
+            self.last_applied = index;
+            self.applied.push(Applied { index, term: entry.term, payload: entry.payload, result });
+        }
     }
 
     fn send(&mut self, to: NodeId, msg: Message) {
@@ -351,6 +601,11 @@ mod tests {
         RaftNode::new(Config::new(id, (1..=n).collect(), id), Box::new(MemDisk::new()))
     }
 
+    fn put(k: &str, v: &str) -> Command {
+        Command::Put { key: k.into(), value: v.into() }
+    }
+
+    /// Deliver messages until the network is quiet.
     fn deliver(nodes: &mut [RaftNode], msgs: Vec<Envelope>) {
         let mut queue = msgs;
         while !queue.is_empty() {
@@ -364,26 +619,38 @@ mod tests {
         }
     }
 
-    #[test]
-    fn single_node_elects_itself() {
-        let mut n = node(1, 1);
-        for _ in 0..40 {
-            n.tick();
-        }
-        assert_eq!(n.role(), Role::Leader);
-    }
-
-    #[test]
-    fn three_nodes_elect_one_leader() {
-        let mut nodes: Vec<RaftNode> = (1..=3).map(|id| node(id, 3)).collect();
-        for _ in 0..100 {
+    fn run(nodes: &mut [RaftNode], ticks: usize) {
+        for _ in 0..ticks {
             let mut msgs = Vec::new();
             for n in nodes.iter_mut() {
                 n.tick();
                 msgs.extend(n.take_messages());
             }
-            deliver(&mut nodes, msgs);
+            deliver(nodes, msgs);
         }
+    }
+
+    fn leader(nodes: &[RaftNode]) -> usize {
+        nodes.iter().position(|n| n.role() == Role::Leader).expect("a leader")
+    }
+
+    #[test]
+    fn single_node_elects_itself_and_commits_alone() {
+        let mut n = node(1, 1);
+        for _ in 0..40 {
+            n.tick();
+        }
+        assert_eq!(n.role(), Role::Leader);
+        n.propose(put("a", "1")).unwrap();
+        let applied = n.take_applied();
+        assert_eq!(applied.last().unwrap().payload, Payload::Cmd(put("a", "1")));
+        assert_eq!(n.kv().get("a").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn three_nodes_elect_one_leader() {
+        let mut nodes: Vec<RaftNode> = (1..=3).map(|id| node(id, 3)).collect();
+        run(&mut nodes, 100);
         let leaders: Vec<_> = nodes.iter().filter(|n| n.role() == Role::Leader).collect();
         assert_eq!(leaders.len(), 1);
         let l = leaders[0].id();
@@ -407,5 +674,86 @@ mod tests {
         let mut n = RaftNode::new(cfg, Box::new(disk));
         n.step(rv(3));
         assert_eq!(n.take_messages()[0].msg, Message::RequestVoteResponse { granted: false });
+    }
+
+    #[test]
+    fn proposals_replicate_and_apply_everywhere() {
+        let mut nodes: Vec<RaftNode> = (1..=3).map(|id| node(id, 3)).collect();
+        run(&mut nodes, 100);
+        let l = leader(&nodes);
+        for i in 0..100 {
+            nodes[l].propose(put(&format!("k{}", i % 7), &format!("v{i}"))).unwrap();
+        }
+        let msgs = nodes[l].take_messages();
+        deliver(&mut nodes, msgs);
+        run(&mut nodes, 20);
+        let want = nodes[l].kv().clone();
+        assert_eq!(want.len(), 7);
+        for n in &nodes {
+            assert_eq!(n.commit_index(), nodes[l].last_index());
+            assert_eq!(n.kv(), &want);
+        }
+    }
+
+    #[test]
+    fn follower_rejects_entries_that_do_not_follow_its_log() {
+        let mut n = node(2, 3);
+        let ae = Envelope {
+            from: 1,
+            to: 2,
+            term: 1,
+            msg: Message::AppendEntries {
+                prev_log_index: 5,
+                prev_log_term: 1,
+                entries: vec![],
+                leader_commit: 0,
+            },
+        };
+        n.step(ae);
+        assert_eq!(
+            n.take_messages()[0].msg,
+            Message::AppendEntriesResponse { success: false, match_index: 0 }
+        );
+    }
+
+    #[test]
+    fn conflicting_uncommitted_entries_are_replaced() {
+        let mut n = node(2, 3);
+        let e = |index, term, v: &str| Entry { index, term, payload: Payload::Cmd(put("k", v)) };
+        let ae = |term, prev_log_index, prev_log_term, entries, leader_commit| Envelope {
+            from: 1,
+            to: 2,
+            term,
+            msg: Message::AppendEntries { prev_log_index, prev_log_term, entries, leader_commit },
+        };
+        // Old leader (term 1) gave us entries 1..=3; only entry 1 was committed.
+        n.step(ae(1, 0, 0, vec![e(1, 1, "a"), e(2, 1, "b"), e(3, 1, "c")], 1));
+        // New leader (term 2) has a different entry 2 and nothing after it.
+        n.step(ae(2, 1, 1, vec![e(2, 2, "B")], 2));
+        assert_eq!(n.last_index(), 2);
+        assert_eq!(n.entry(2).unwrap().term, 2);
+        assert_eq!(n.kv().get("k").map(String::as_str), Some("B"));
+    }
+
+    #[test]
+    fn restarted_follower_catches_up() {
+        let disks: Vec<MemDisk> = (0..3).map(|_| MemDisk::new()).collect();
+        let cfg = |id: NodeId| Config::new(id, vec![1, 2, 3], id);
+        let mut nodes: Vec<RaftNode> =
+            (1..=3).map(|id| RaftNode::new(cfg(id), Box::new(disks[(id - 1) as usize].clone()))).collect();
+        run(&mut nodes, 100);
+        let l = leader(&nodes);
+        let f = (l + 1) % 3;
+        for i in 0..50 {
+            nodes[l].propose(put(&format!("k{i}"), "x")).unwrap();
+        }
+        let msgs = nodes[l].take_messages();
+        deliver(&mut nodes, msgs);
+        // Crash the follower: it loses its memory but keeps its disk.
+        nodes[f] = RaftNode::new(cfg((f + 1) as NodeId), Box::new(disks[f].clone()));
+        assert_eq!(nodes[f].kv().len(), 0);
+        run(&mut nodes, 50);
+        assert_eq!(nodes[f].kv(), nodes[l].kv());
+        assert_eq!(nodes[f].kv().len(), 50);
     }
 }
