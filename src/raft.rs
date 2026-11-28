@@ -65,8 +65,13 @@ pub struct Snapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
     /// "Please vote for me." Sent by a candidate.
-    RequestVote { last_log_index: Index, last_log_term: Term },
-    RequestVoteResponse { granted: bool },
+    RequestVote {
+        last_log_index: Index,
+        last_log_term: Term,
+    },
+    RequestVoteResponse {
+        granted: bool,
+    },
     /// "Here are log entries that come after (prev_log_index, prev_log_term)."
     /// With no entries, it's a heartbeat: "I'm still the leader."
     AppendEntries {
@@ -77,10 +82,15 @@ pub enum Message {
     },
     /// On success, `match_index` is the last index the follower now shares
     /// with the leader. On failure, it's a hint about where to retry from.
-    AppendEntriesResponse { success: bool, match_index: Index },
+    AppendEntriesResponse {
+        success: bool,
+        match_index: Index,
+    },
     /// "You're so far behind that the entries you need are gone. Here's the
     /// whole map instead." Answered with an `AppendEntriesResponse`.
-    InstallSnapshot { snapshot: Snapshot },
+    InstallSnapshot {
+        snapshot: Snapshot,
+    },
 }
 
 /// A message plus who sent it, who it's for, and the sender's term.
@@ -426,13 +436,10 @@ impl RaftNode {
         // current term so it steps down.
         if env.term < self.hs.term {
             match env.msg {
-                Message::RequestVote { .. } => {
-                    self.send(env.from, Message::RequestVoteResponse { granted: false })
+                Message::RequestVote { .. } => self.send(env.from, Message::RequestVoteResponse { granted: false }),
+                Message::AppendEntries { .. } | Message::InstallSnapshot { .. } => {
+                    self.send(env.from, Message::AppendEntriesResponse { success: false, match_index: 0 })
                 }
-                Message::AppendEntries { .. } | Message::InstallSnapshot { .. } => self.send(
-                    env.from,
-                    Message::AppendEntriesResponse { success: false, match_index: 0 },
-                ),
                 _ => {}
             }
             return;
@@ -449,8 +456,9 @@ impl RaftNode {
                     }
                 }
             }
-            Message::AppendEntries { prev_log_index, prev_log_term, entries, leader_commit } => self
-                .handle_append_entries(env.from, prev_log_index, prev_log_term, entries, leader_commit),
+            Message::AppendEntries { prev_log_index, prev_log_term, entries, leader_commit } => {
+                self.handle_append_entries(env.from, prev_log_index, prev_log_term, entries, leader_commit)
+            }
             Message::AppendEntriesResponse { success, match_index } => {
                 self.handle_append_response(env.from, success, match_index)
             }
@@ -849,12 +857,8 @@ mod tests {
         let disk = MemDisk::new();
         let cfg = Config::new(1, vec![1, 2, 3], 1);
         let mut n = RaftNode::new(cfg.clone(), Box::new(disk.clone()));
-        let rv = |from| Envelope {
-            from,
-            to: 1,
-            term: 5,
-            msg: Message::RequestVote { last_log_index: 0, last_log_term: 0 },
-        };
+        let rv =
+            |from| Envelope { from, to: 1, term: 5, msg: Message::RequestVote { last_log_index: 0, last_log_term: 0 } };
         n.step(rv(2));
         assert_eq!(n.take_messages()[0].msg, Message::RequestVoteResponse { granted: true });
         // Crash and restart: the vote for node 2 in term 5 must be remembered.
@@ -889,18 +893,10 @@ mod tests {
             from: 1,
             to: 2,
             term: 1,
-            msg: Message::AppendEntries {
-                prev_log_index: 5,
-                prev_log_term: 1,
-                entries: vec![],
-                leader_commit: 0,
-            },
+            msg: Message::AppendEntries { prev_log_index: 5, prev_log_term: 1, entries: vec![], leader_commit: 0 },
         };
         n.step(ae);
-        assert_eq!(
-            n.take_messages()[0].msg,
-            Message::AppendEntriesResponse { success: false, match_index: 0 }
-        );
+        assert_eq!(n.take_messages()[0].msg, Message::AppendEntriesResponse { success: false, match_index: 0 });
     }
 
     #[test]

@@ -49,7 +49,8 @@ fn num<T: std::str::FromStr>(flag: &str, v: &str) -> T {
 }
 
 fn parse() -> Opts {
-    let mut o = Opts { cluster: vec![], clients: 16, seconds: 20, keys: 1000, value_size: 100, reads: 0.0, etcd: false };
+    let mut o =
+        Opts { cluster: vec![], clients: 16, seconds: 20, keys: 1000, value_size: 100, reads: 0.0, etcd: false };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         if flag == "--etcd" {

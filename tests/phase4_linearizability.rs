@@ -32,11 +32,7 @@ fn linearizable_under_partitions_crashes_and_restarts() {
          {unchecked} histories too large to check",
         failures.len()
     );
-    assert!(
-        failures.is_empty(),
-        "{} of {n} seeds failed (replay with: raftkv-sim --seed N --verbose)",
-        failures.len()
-    );
+    assert!(failures.is_empty(), "{} of {n} seeds failed (replay with: raftkv-sim --seed N --verbose)", failures.len());
     assert_eq!(unchecked, 0, "some histories were too large for the checker");
     assert!(ops > 0 && crashes > 0, "the simulation didn't exercise clients and crashes");
     let mid_step: u64 = reports.iter().map(|r| r.mid_step_crashes).sum();
@@ -68,11 +64,7 @@ fn checker_catches_stale_reads() {
         c.bugs.stale_reads = true;
         c
     });
-    let caught: Vec<u64> = reports
-        .iter()
-        .filter(|r| r.linearizable == Some(false))
-        .map(|r| r.seed)
-        .collect();
+    let caught: Vec<u64> = reports.iter().filter(|r| r.linearizable == Some(false)).map(|r| r.seed).collect();
     eprintln!("stale-reads bug caught in {} of 1000 seeds", caught.len());
     assert!(!caught.is_empty(), "the checker never noticed stale reads");
 }

@@ -127,11 +127,7 @@ fn real_cluster_compacts_its_log_and_catches_up_by_snapshot() {
     // entries away, so it can only catch up by installing a snapshot.
     let t0 = Instant::now();
     nodes[2] = Some(start(3, &peers, &dir));
-    let target = (0..2)
-        .filter_map(|i| ClusterClient::status(&addrs[i]).ok())
-        .map(|s| s.commit_index)
-        .max()
-        .unwrap();
+    let target = (0..2).filter_map(|i| ClusterClient::status(&addrs[i]).ok()).map(|s| s.commit_index).max().unwrap();
     loop {
         let s = ClusterClient::status(&addrs[2]).ok();
         if s.as_ref().is_some_and(|s| s.last_applied >= target) {

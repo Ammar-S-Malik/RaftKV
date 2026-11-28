@@ -17,10 +17,10 @@ use raftkv::client::{Client, ClusterClient};
 use raftkv::protocol::{Call, Request, Response};
 use raftkv::raft::{Envelope, Message};
 use raftkv::sim::{run_seeds, SimConfig};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -227,7 +227,11 @@ fn background_compaction_survives_kill_9_under_load() {
 
     let acked = acked.lock().unwrap();
     let statuses: Vec<_> = cluster.addrs.iter().filter_map(|a| ClusterClient::status(a).ok()).collect();
-    eprintln!("{} keys acknowledged; snapshot indexes {:?}", acked.len(), statuses.iter().map(|s| s.snapshot_index).collect::<Vec<_>>());
+    eprintln!(
+        "{} keys acknowledged; snapshot indexes {:?}",
+        acked.len(),
+        statuses.iter().map(|s| s.snapshot_index).collect::<Vec<_>>()
+    );
     assert!(acked.len() > 500, "too few writes to mean anything");
     assert!(statuses.iter().any(|s| s.snapshot_index > 0), "nobody compacted");
     let mut c = ClusterClient::new(cluster.addrs.clone());

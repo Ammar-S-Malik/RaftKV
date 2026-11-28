@@ -259,11 +259,7 @@ impl FileDisk {
             return;
         }
         let c = self.compaction.take().unwrap();
-        let size = c
-            .writer
-            .join()
-            .expect("compaction thread panicked")
-            .expect("writing the compacted Raft log failed");
+        let size = c.writer.join().expect("compaction thread panicked").expect("writing the compacted Raft log failed");
         let tmp = self.wal.temp_path();
         self.wal.replace_with(&tmp, size, &c.tail).expect("swapping in the compacted Raft log failed");
     }

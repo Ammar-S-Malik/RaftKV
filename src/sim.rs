@@ -207,9 +207,16 @@ enum Reply {
 
 #[derive(Clone, Debug)]
 enum ClientState {
-    Idle { until: u64 },
+    Idle {
+        until: u64,
+    },
     /// `since`: when the operation started (for giving up on it).
-    Waiting { req: u64, op: usize, deadline: u64, since: u64 },
+    Waiting {
+        req: u64,
+        op: usize,
+        deadline: u64,
+        since: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -286,11 +293,7 @@ impl Sim {
             })
             .collect();
         let disks: Vec<MemDisk> = ids.iter().map(|_| MemDisk::new()).collect();
-        let nodes = configs
-            .iter()
-            .zip(&disks)
-            .map(|(c, d)| RaftNode::new(c.clone(), Box::new(d.clone())))
-            .collect();
+        let nodes = configs.iter().zip(&disks).map(|(c, d)| RaftNode::new(c.clone(), Box::new(d.clone()))).collect();
         let clients = (0..cfg.clients as ClientId)
             .map(|id| Client {
                 id,
@@ -757,10 +760,7 @@ impl Sim {
             if role == Role::Leader {
                 let first = *self.leaders.entry(term).or_insert(id);
                 if first != id {
-                    self.violate(format!(
-                        "tick {}: two leaders in term {term}: node {first} and node {id}",
-                        self.now
-                    ));
+                    self.violate(format!("tick {}: two leaders in term {term}: node {first} and node {id}", self.now));
                 }
             }
         }
@@ -772,8 +772,7 @@ impl Sim {
         if !self.violations.is_empty() {
             return None;
         }
-        let leaders: Vec<usize> =
-            (0..self.nodes.len()).filter(|&i| self.nodes[i].role() == Role::Leader).collect();
+        let leaders: Vec<usize> = (0..self.nodes.len()).filter(|&i| self.nodes[i].role() == Role::Leader).collect();
         if leaders.len() != 1 {
             self.violate(format!(
                 "after {} calm ticks there are {} leaders, expected exactly 1",
@@ -822,10 +821,7 @@ impl Sim {
                     println!("history of key {key} (call, return, client, op, answer):");
                     for op in &ops {
                         let ret = op.ret.map_or("never".to_string(), |r| r.to_string());
-                        println!(
-                            "  {:>6} {:>6}  client {}  {:?} -> {:?}",
-                            op.call, ret, op.client, op.kind, op.output
-                        );
+                        println!("  {:>6} {:>6}  client {}  {:?} -> {:?}", op.call, ret, op.client, op.kind, op.output);
                     }
                 }
                 self.violate(format!(

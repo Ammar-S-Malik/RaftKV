@@ -17,9 +17,7 @@ use raftkv::client::{Client, ClusterClient};
 use raftkv::protocol::Response;
 
 fn usage() -> ! {
-    eprintln!(
-        "usage: raftkv-cli [--cluster ADDR,ADDR,... | --addr ADDR] (get KEY | put KEY VALUE | del KEY | status)"
-    );
+    eprintln!("usage: raftkv-cli [--cluster ADDR,ADDR,... | --addr ADDR] (get KEY | put KEY VALUE | del KEY | status)");
     std::process::exit(2);
 }
 

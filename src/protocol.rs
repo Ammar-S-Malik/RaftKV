@@ -25,9 +25,16 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
-    Get { key: String },
-    Put { key: String, value: String },
-    Delete { key: String },
+    Get {
+        key: String,
+    },
+    Put {
+        key: String,
+        value: String,
+    },
+    Delete {
+        key: String,
+    },
     /// Ask a cluster node about itself (role, term, leader, log position).
     Status,
 }
@@ -71,7 +78,9 @@ pub enum Response {
     /// Success. For Get, the value; for Put and Delete, the previous value.
     Value(Option<String>),
     /// This node isn't the leader. `leader` is the leader's address, if known.
-    NotLeader { leader: Option<String> },
+    NotLeader {
+        leader: Option<String>,
+    },
     Status(Status),
     Error(String),
 }

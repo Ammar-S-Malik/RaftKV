@@ -36,11 +36,7 @@ fn same_commands_same_order_across_many_seeds() {
          {applies} applies checked",
         failures.len()
     );
-    assert!(
-        failures.is_empty(),
-        "{} of {n} seeds failed (replay with: raftkv-sim --seed N --verbose)",
-        failures.len()
-    );
+    assert!(failures.is_empty(), "{} of {n} seeds failed (replay with: raftkv-sim --seed N --verbose)", failures.len());
     assert!(proposals > 0 && committed > 0, "the simulation never committed anything");
 }
 

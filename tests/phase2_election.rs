@@ -25,10 +25,7 @@ fn one_leader_per_term_across_many_seeds() {
     }
     let terms: usize = reports.iter().map(|r| r.terms_with_leader).sum();
     let msgs: u64 = reports.iter().map(|r| r.messages_delivered).sum();
-    eprintln!(
-        "{n} seeds, {} failed; {terms} elected terms checked, {msgs} messages delivered",
-        failures.len()
-    );
+    eprintln!("{n} seeds, {} failed; {terms} elected terms checked, {msgs} messages delivered", failures.len());
     assert!(failures.is_empty(), "{} of {n} seeds failed (replay with: raftkv-sim --seed N --verbose)", failures.len());
 }
 

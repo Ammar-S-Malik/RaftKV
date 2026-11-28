@@ -207,11 +207,8 @@ async fn main() -> std::io::Result<()> {
     let listen = args.listen.clone().unwrap_or_else(|| args.peers[&id].clone());
     let listener = TcpListener::bind(&listen).await?;
     log(id, format!("listening on {listen}"));
-    let check = Arc::new(PeerCheck {
-        id,
-        members: args.peers.keys().copied().collect(),
-        token: args.cluster_token.clone(),
-    });
+    let check =
+        Arc::new(PeerCheck { id, members: args.peers.keys().copied().collect(), token: args.cluster_token.clone() });
     tokio::spawn(accept_loop(listener, inbox, check));
 
     driver(node, peers_rx, clients_rx, outboxes, args.peers, args.request_timeout).await;
@@ -430,7 +427,13 @@ async fn read_line<R: AsyncBufRead + Unpin>(r: &mut R, max: usize) -> std::io::R
     String::from_utf8(buf).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-async fn handle_connection(sock: TcpStream, inbox: Inbox, conn: u64, check: Arc<PeerCheck>, client_slots: Arc<Semaphore>) {
+async fn handle_connection(
+    sock: TcpStream,
+    inbox: Inbox,
+    conn: u64,
+    check: Arc<PeerCheck>,
+    client_slots: Arc<Semaphore>,
+) {
     let (r, mut w) = sock.into_split();
     let mut r = BufReader::new(r);
     let Ok(Some(first)) = read_line(&mut r, MAX_CLIENT_LINE).await else { return };
@@ -504,4 +507,3 @@ async fn handle_connection(sock: TcpStream, inbox: Inbox, conn: u64, check: Arc<
         };
     }
 }
-

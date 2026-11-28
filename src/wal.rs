@@ -35,12 +35,7 @@ impl Wal {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
 
@@ -172,13 +167,8 @@ mod tests {
     use super::*;
 
     fn tmp_path(name: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir()
-            .join(format!("raftkv-wal-{name}-{}-{nanos}", std::process::id()))
-            .join("x.wal")
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("raftkv-wal-{name}-{}-{nanos}", std::process::id())).join("x.wal")
     }
 
     #[test]

@@ -13,7 +13,7 @@
 use raftkv::client::ClusterClient;
 use raftkv::protocol::Response;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,7 +43,7 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-fn start(id: u64, peers: &str, dir: &PathBuf) -> Node {
+fn start(id: u64, peers: &str, dir: &Path) -> Node {
     Node(
         Command::new(env!("CARGO_BIN_EXE_raftkv-server"))
             .args(["--id", &id.to_string(), "--peers", peers, "--data"])
