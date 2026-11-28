@@ -399,14 +399,37 @@ async fn peer_sender(me: NodeId, token: Option<String>, addr: String, mut rx: mp
 }
 
 async fn accept_loop(listener: TcpListener, inbox: Inbox, check: Arc<PeerCheck>) {
+    let nonce = process_nonce();
     let mut next_conn: u64 = 0;
     let client_slots = Arc::new(Semaphore::new(MAX_CLIENTS));
     loop {
         let Ok((sock, _)) = listener.accept().await else { continue };
         let _ = sock.set_nodelay(true);
         next_conn += 1;
-        tokio::spawn(handle_connection(sock, inbox.clone(), next_conn, check.clone(), client_slots.clone()));
+        let anon = anon_client_id(nonce, next_conn);
+        tokio::spawn(handle_connection(sock, inbox.clone(), anon, check.clone(), client_slots.clone()));
     }
+}
+
+/// A random number picked once per server process.
+fn process_nonce() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    h.write_u32(std::process::id());
+    h.finish()
+}
+
+/// The client id given to a connection that doesn't number its requests.
+///
+/// Sessions live in the replicated map, so this id must not repeat on another
+/// node or after a restart: if it did, a new connection's first request would
+/// look like a repeat of an old one, get the old answer and never run. So it
+/// mixes a per-process random number (30 bits) with the connection number (32
+/// bits). Bit 62 is always set and bit 63 never is, which keeps it apart from
+/// `ClusterClient` ids (always below 2^62).
+fn anon_client_id(nonce: u64, conn: u64) -> u64 {
+    (1u64 << 62) | ((nonce & 0x3FFF_FFFF) << 32) | (conn & 0xFFFF_FFFF)
 }
 
 /// Read one line of at most `max` bytes (without its line ending). `Ok(None)`
@@ -430,7 +453,7 @@ async fn read_line<R: AsyncBufRead + Unpin>(r: &mut R, max: usize) -> std::io::R
 async fn handle_connection(
     sock: TcpStream,
     inbox: Inbox,
-    conn: u64,
+    anon_client: u64,
     check: Arc<PeerCheck>,
     client_slots: Arc<Semaphore>,
 ) {
@@ -472,7 +495,6 @@ async fn handle_connection(
     };
     // Plain requests (no number) get one made up per connection, so they
     // still run at most once each, but can't be safely retried elsewhere.
-    let anon_client = (1u64 << 62) | conn;
     let mut anon_seq = 0u64;
     let mut line = Some(first);
     while let Some(text) = line {
