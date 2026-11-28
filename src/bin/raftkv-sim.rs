@@ -8,6 +8,7 @@
 //!     raftkv-sim --bug-skip-log-check another deliberate bug: followers accept mismatched logs
 //!     raftkv-sim --bug-stale-reads    another: any node answers reads from its own copy
 //!     raftkv-sim --bug-ignore-snapshot another: a follower ignores the data in a snapshot
+//!     raftkv-sim --bug-send-before-sync another: messages leave before the disk is synced
 
 use raftkv::raft::Bugs;
 use raftkv::sim::{run_seeds, Sim, SimConfig};
@@ -15,7 +16,7 @@ use raftkv::sim::{run_seeds, Sim, SimConfig};
 fn usage() -> ! {
     eprintln!(
         "usage: raftkv-sim [--seeds N] [--start S] [--seed S [--verbose]] \
-         [--bug-vote-twice] [--bug-skip-log-check] [--bug-stale-reads] [--bug-ignore-snapshot]"
+         [--bug-vote-twice] [--bug-skip-log-check] [--bug-stale-reads] [--bug-ignore-snapshot] [--bug-send-before-sync]"
     );
     std::process::exit(2);
 }
@@ -35,6 +36,7 @@ fn main() {
             "--bug-skip-log-check" => bugs.skip_log_check = true,
             "--bug-stale-reads" => bugs.stale_reads = true,
             "--bug-ignore-snapshot" => bugs.ignore_snapshot_data = true,
+            "--bug-send-before-sync" => bugs.send_before_sync = true,
             _ => usage(),
         }
     }
@@ -68,8 +70,9 @@ fn main() {
             r.trace_hash
         );
         println!(
-            "{} crashes, {} snapshots installed; {} client operations answered, {} never answered, {} retries; linearizable: {}",
+            "{} crashes ({} mid-step), {} snapshots installed; {} client operations answered, {} never answered, {} retries; linearizable: {}",
             r.crashes,
+            r.mid_step_crashes,
             r.snapshots_installed,
             r.ops_ok,
             r.ops_unknown,
@@ -100,6 +103,7 @@ fn main() {
     let ops: u64 = reports.iter().map(|r| r.ops_ok + r.ops_unknown).sum();
     let unknown: u64 = reports.iter().map(|r| r.ops_unknown).sum();
     let crashes: u64 = reports.iter().map(|r| r.crashes).sum();
+    let mid_step: u64 = reports.iter().map(|r| r.mid_step_crashes).sum();
     let unchecked = reports.iter().filter(|r| r.linearizable.is_none()).count();
     let snapshots: u64 = reports.iter().map(|r| r.snapshots_installed).sum();
     println!(
@@ -109,7 +113,7 @@ fn main() {
         failed.len()
     );
     println!(
-        "  {terms} elected terms, {committed} entries committed, {applies} applies checked, {crashes} crashes, \
+        "  {terms} elected terms, {committed} entries committed, {applies} applies checked, {crashes} crashes ({mid_step} mid-step), \
          {snapshots} snapshots installed"
     );
     println!(

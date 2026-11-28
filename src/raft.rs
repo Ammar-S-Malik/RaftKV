@@ -111,6 +111,9 @@ pub struct Bugs {
     /// When a snapshot arrives from the leader, keep the old map instead of
     /// loading the snapshot's.
     pub ignore_snapshot_data: bool,
+    /// Let messages out without syncing the disk first, so a node can promise
+    /// something (a vote, a stored entry) that a crash then makes it forget.
+    pub send_before_sync: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -334,7 +337,9 @@ impl RaftNode {
                 }
             }
         }
-        self.disk.sync();
+        if !self.cfg.bugs.send_before_sync {
+            self.disk.sync();
+        }
         self.durable = self.last_index();
         self.maybe_commit(); // Our own copies just became durable.
         std::mem::take(&mut self.outbox)

@@ -39,6 +39,24 @@ fn linearizable_under_partitions_crashes_and_restarts() {
     );
     assert_eq!(unchecked, 0, "some histories were too large for the checker");
     assert!(ops > 0 && crashes > 0, "the simulation didn't exercise clients and crashes");
+    let mid_step: u64 = reports.iter().map(|r| r.mid_step_crashes).sum();
+    assert!(mid_step > 0, "no crash ever hit a node between a change and its fsync");
+}
+
+/// The simulated disk loses writes that were never synced, and crashes can hit a
+/// node between changing its state and syncing it. So a node that lets a message
+/// out before its disk is synced (it could vote, crash, forget the vote and vote
+/// again) must be caught.
+#[test]
+fn checker_catches_sending_before_sync() {
+    let reports = run_seeds(0..1000, |seed| {
+        let mut c = SimConfig::random(seed);
+        c.bugs.send_before_sync = true;
+        c
+    });
+    let caught = reports.iter().filter(|r| !r.passed()).count();
+    eprintln!("send-before-sync bug caught in {caught} of 1000 seeds");
+    assert!(caught > 0, "losing unsynced writes in a crash was never noticed");
 }
 
 /// A broken store must be caught: let any node answer reads from its own copy

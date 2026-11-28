@@ -12,7 +12,10 @@
 //! - split the nodes into groups that can't hear each other (a partition).
 //!
 //! Nodes can also **crash**: everything in memory is lost, the disk survives,
-//! and the node restarts from its disk some time later.
+//! and the node restarts from its disk some time later. A crash can land in the
+//! middle of a step, after the node has changed its state but before it has
+//! synced its disk and sent anything. Writes that were never synced may then be
+//! lost, all of them or just the newest few, as on a real machine.
 //!
 //! Clients send get/put/delete requests over that network to whichever node
 //! they think is the leader, and record exactly what they saw: when they asked,
@@ -126,8 +129,10 @@ pub struct SimReport {
     pub ops_unknown: u64,
     /// Times a client re-sent a request after a timeout or a redirect.
     pub retries: u64,
-    /// Node crashes.
+    /// Node crashes (including the mid-step ones).
     pub crashes: u64,
+    /// Crashes that hit a node after it changed state but before it synced.
+    pub mid_step_crashes: u64,
     /// Snapshots a leader sent to a follower that was too far behind for entries.
     pub snapshots_installed: u64,
     /// `Some(true)` linearizable, `Some(false)` not, `None` checker out of budget.
@@ -191,6 +196,7 @@ pub struct Sim {
     /// When each crashed node comes back.
     restart_at: Vec<u64>,
     crashes: u64,
+    mid_step_crashes: u64,
     snapshots_installed: u64,
     /// Messages in flight, keyed by (delivery time, sequence number).
     in_flight: BTreeMap<(u64, u64), NetMsg>,
@@ -261,6 +267,7 @@ impl Sim {
             configs,
             disks,
             crashes: 0,
+            mid_step_crashes: 0,
             snapshots_installed: 0,
             cfg,
             rng,
@@ -306,6 +313,7 @@ impl Sim {
             ops_unknown: self.history.len() as u64 - answered,
             retries: self.retries,
             crashes: self.crashes,
+            mid_step_crashes: self.mid_step_crashes,
             snapshots_installed: self.snapshots_installed,
             linearizable,
             messages_delivered: self.delivered,
@@ -368,6 +376,9 @@ impl Sim {
                 continue;
             }
             self.nodes[i].tick();
+            if self.maybe_crash_mid_step(i) {
+                continue;
+            }
             self.collect(i);
         }
         self.observe();
@@ -384,6 +395,9 @@ impl Sim {
                 }
                 self.delivered += 1;
                 self.nodes[to].step(env);
+                if self.maybe_crash_mid_step(to) {
+                    return;
+                }
                 self.collect(to);
                 self.observe();
             }
@@ -406,12 +420,35 @@ impl Sim {
     /// The node loses everything in memory (including which clients it owed an
     /// answer). Its disk survives.
     fn crash(&mut self, i: usize) {
+        // Some prefix of the writes that were never synced reaches the disk;
+        // the rest is lost.
+        let unsynced = self.disks[i].unsynced();
+        let keep = if unsynced == 0 { 0 } else { self.rng.gen_range(0..=unsynced) };
+        self.disks[i].crash(keep);
         self.up[i] = false;
         self.crashes += 1;
         self.pending[i].clear();
         self.restart_at[i] = self.now + self.rng.gen_range(10..=400);
         let (id, back) = (self.nodes[i].id(), self.restart_at[i]);
         self.log(|| format!("node {id} CRASHED (back at t={back})"));
+    }
+
+    /// Maybe crash node `i` right after it handled something, before its disk
+    /// is synced and before anything it wants to send leaves (chaos only).
+    /// Returns whether it crashed.
+    fn maybe_crash_mid_step(&mut self, i: usize) -> bool {
+        if self.calm() || self.cfg.crash_rate == 0.0 || !self.rng.gen_bool(self.cfg.crash_rate / 4.0) {
+            return false;
+        }
+        self.mid_step_crashes += 1;
+        let (id, unsynced) = (self.nodes[i].id(), self.disks[i].unsynced());
+        self.log(|| format!("node {id} crashing mid-step with {unsynced} unsynced writes"));
+        // What it applied in memory still has to agree with everyone else, even
+        // though it dies before telling anyone. (It may also have saved a
+        // snapshot of those entries, which is durable at once.)
+        self.record_applied(i, false);
+        self.crash(i);
+        true
     }
 
     /// Start the node again from what's on its disk. It rebuilds its key-value
@@ -442,6 +479,9 @@ impl Sim {
             Some((index, term)) => {
                 self.proposals += 1;
                 self.pending[i].insert(index, (term, client, req));
+                if self.maybe_crash_mid_step(i) {
+                    return;
+                }
                 self.collect(i);
             }
             None => {
@@ -572,6 +612,13 @@ impl Sim {
         for env in self.nodes[i].take_messages() {
             self.send(NetMsg::Raft(env));
         }
+        self.record_applied(i, true);
+    }
+
+    /// Check what node `i` applied (and any snapshot it installed) against the
+    /// cluster-wide record. With `answer`, also reply to the clients whose
+    /// commands it applied; a node that crashed before syncing answers no one.
+    fn record_applied(&mut self, i: usize, answer: bool) {
         if let Some(index) = self.nodes[i].take_snapshot_installed() {
             // The node jumped to the leader's snapshot. A snapshot only holds
             // committed entries, so someone must already have applied up to it.
@@ -612,7 +659,7 @@ impl Sim {
             // Answer the client, but only if this is the entry its command went
             // into. A different term here means another leader overwrote it.
             if let Some((term, client, req)) = self.pending[i].remove(&a.index) {
-                if term == a.term {
+                if answer && term == a.term {
                     self.respond(client, req, id, Reply::Done(a.result));
                 }
             }

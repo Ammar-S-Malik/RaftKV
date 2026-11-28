@@ -46,11 +46,38 @@ struct DiskState {
     hs: HardState,
     snapshot: Option<Snapshot>,
     log: Vec<Entry>,
+    /// Writes that have been made but not synced yet, oldest first. A real disk
+    /// keeps these in the operating system's cache, where a crash can lose them.
+    unsynced: Vec<Write>,
+}
+
+/// One write waiting for `sync`.
+#[derive(Clone, Debug)]
+enum Write {
+    HardState(HardState),
+    Entries(Vec<Entry>),
+}
+
+impl DiskState {
+    fn apply(&mut self, w: Write) {
+        match w {
+            Write::HardState(hs) => self.hs = hs,
+            Write::Entries(entries) => {
+                let first = entries[0].index;
+                self.log.retain(|e| e.index < first);
+                self.log.extend(entries);
+            }
+        }
+    }
 }
 
 /// An in-memory disk shared between a node and the simulator. When the simulator
 /// "crashes" a node it throws the node away but keeps this, exactly like a real
 /// machine losing its RAM but keeping its hard drive.
+///
+/// Like a real disk, a write only becomes safe once `sync` has run. Until then it
+/// sits in a cache, and `crash` decides how much of that cache made it to the
+/// platter: some of the oldest unsynced writes may survive, the rest are lost.
 #[derive(Clone, Debug, Default)]
 pub struct MemDisk {
     inner: Arc<Mutex<DiskState>>,
@@ -61,33 +88,62 @@ impl MemDisk {
         Self::default()
     }
 
+    /// The hard state as it would be found after a crash right now (synced writes only).
     pub fn hard_state(&self) -> HardState {
         self.inner.lock().unwrap().hs.clone()
+    }
+
+    /// How many writes are waiting for a sync.
+    pub fn unsynced(&self) -> usize {
+        self.inner.lock().unwrap().unsynced.len()
+    }
+
+    /// The machine lost power. The oldest `keep` unsynced writes happened to reach
+    /// the disk anyway (a log is written in order, so only a prefix can survive);
+    /// everything after them is gone.
+    pub fn crash(&self, keep: usize) {
+        let mut s = self.inner.lock().unwrap();
+        let pending = std::mem::take(&mut s.unsynced);
+        for w in pending.into_iter().take(keep) {
+            s.apply(w);
+        }
     }
 }
 
 impl Disk for MemDisk {
     fn load(&mut self) -> (HardState, Option<Snapshot>, Vec<Entry>) {
         let s = self.inner.lock().unwrap();
+        assert!(s.unsynced.is_empty(), "load after unsynced writes: call crash() first");
         (s.hs.clone(), s.snapshot.clone(), s.log.clone())
     }
 
+    /// Durable when it returns (it stands for write-new-file, fsync, rename), and
+    /// it replaces everything, so it also covers any writes still waiting.
     fn save_snapshot(&mut self, snapshot: &Snapshot, hs: &HardState, log: &[Entry]) {
         let mut s = self.inner.lock().unwrap();
         s.snapshot = Some(snapshot.clone());
         s.hs = hs.clone();
         s.log = log.to_vec();
+        s.unsynced.clear();
     }
 
     fn save_hard_state(&mut self, hs: &HardState) {
-        self.inner.lock().unwrap().hs = hs.clone();
+        self.inner.lock().unwrap().unsynced.push(Write::HardState(hs.clone()));
     }
 
     fn append_entries(&mut self, entries: &[Entry]) {
-        let Some(first) = entries.first() else { return };
+        if entries.is_empty() {
+            return;
+        }
+        self.inner.lock().unwrap().unsynced.push(Write::Entries(entries.to_vec()));
+    }
+
+    fn sync(&mut self) {
         let mut s = self.inner.lock().unwrap();
-        s.log.retain(|e| e.index < first.index);
-        s.log.extend_from_slice(entries);
+        let pending = std::mem::take(&mut s.unsynced);
+        for w in pending {
+            s.apply(w);
+        }
     }
 }
 
@@ -207,6 +263,47 @@ mod tests {
     fn entry(index: u64, term: u64) -> Entry {
         let cmd = Command::Put { key: "k".into(), value: format!("{index}-{term}") };
         Entry { index, term, payload: Payload::Cmd { client: 1, seq: index, cmd } }
+    }
+
+    #[test]
+    fn mem_disk_loses_unsynced_writes_in_a_crash() {
+        let mut disk = MemDisk::new();
+        disk.save_hard_state(&HardState { term: 1, voted_for: Some(1) });
+        disk.append_entries(&[entry(1, 1)]);
+        disk.sync();
+        // Three writes that never get synced.
+        disk.save_hard_state(&HardState { term: 2, voted_for: Some(3) });
+        disk.append_entries(&[entry(2, 2)]);
+        disk.append_entries(&[entry(3, 2)]);
+        assert_eq!(disk.unsynced(), 3);
+        // Crash an independent copy of the disk, keeping `keep` unsynced writes.
+        let after = |keep| {
+            let mut copy = MemDisk { inner: Arc::new(Mutex::new(disk.inner.lock().unwrap().clone())) };
+            copy.crash(keep);
+            copy.load()
+        };
+        // Nothing survives: back to the last sync.
+        let (hs, _, log) = after(0);
+        assert_eq!(hs, HardState { term: 1, voted_for: Some(1) });
+        assert_eq!(log, vec![entry(1, 1)]);
+        // Only the oldest unsynced write survives (a prefix, never a gap).
+        let (hs, _, log) = after(1);
+        assert_eq!(hs.term, 2);
+        assert_eq!(log, vec![entry(1, 1)]);
+        let (_, _, log) = after(3);
+        assert_eq!(log, vec![entry(1, 1), entry(2, 2), entry(3, 2)]);
+    }
+
+    #[test]
+    fn mem_disk_snapshot_is_durable_at_once() {
+        let mut disk = MemDisk::new();
+        disk.append_entries(&[entry(1, 1)]);
+        let snap = Snapshot { last_index: 1, last_term: 1, data: "{}".into() };
+        disk.save_snapshot(&snap, &HardState { term: 1, voted_for: None }, &[]);
+        disk.crash(0);
+        let (_, s, log) = disk.load();
+        assert_eq!(s, Some(snap));
+        assert!(log.is_empty());
     }
 
     #[test]
