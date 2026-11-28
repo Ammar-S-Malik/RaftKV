@@ -1,4 +1,4 @@
-# raftkv
+# RaftKV
 
 A linearizable, fault-tolerant key-value store in Rust, built from scratch on the
 [Raft consensus algorithm](https://raft.github.io/raft.pdf). There is no consensus library;
@@ -93,11 +93,11 @@ Testing found real bugs during development. These are written up in [`docs/`](do
 
 ## Benchmarks
 
-3-node raftkv and 3-node etcd v3.7.4 clusters on the same machine (Intel Core i5-14400F, NVMe SSD,
+3-node RaftKV and 3-node etcd v3.7.4 clusters on the same machine (Intel Core i5-14400F, NVMe SSD,
 Windows 11), both driven by the same load generator: 1,000 keys, 100-byte values, median of three
 10-second runs, zero errors. All reads are linearizable.
 
-| Workload | raftkv ops/s | raftkv p50 / p99 (ms) | etcd ops/s | etcd p50 / p99 (ms) |
+| Workload | RaftKV ops/s | RaftKV p50 / p99 (ms) | etcd ops/s | etcd p50 / p99 (ms) |
 |---|---:|---:|---:|---:|
 | Writes, 1 client | 177 | 5.86 / 7.21 | 190 | 4.89 / 12.67 |
 | Writes, 16 clients | 968 | 16.86 / 22.25 | 793 | 19.80 / 38.02 |
@@ -105,10 +105,10 @@ Windows 11), both driven by the same load generator: 1,000 keys, 100-byte values
 | Reads, 64 clients | 3,532 | 18.03 / 36.43 | 6,793 | 8.22 / 31.64 |
 | 50/50 mix, 64 clients | 3,516 | 18.07 / 32.36 | 2,013 | 28.95 / 67.00 |
 
-- **Concurrent writes:** raftkv achieves about 43% more throughput and about half the p99 latency. Both systems
+- **Concurrent writes:** RaftKV achieves about 43% more throughput and about half the p99 latency. Both systems
   batch fsyncs. etcd also maintains a multi-version store on disk, so it does more work per write.
 - **Reads:** etcd is about 2x faster, because it serves linearizable reads with ReadIndex (confirming
-  leadership with a quorum, without writing to the log), while raftkv sends reads through the log.
+  leadership with a quorum, without writing to the log), while RaftKV sends reads through the log.
 - **Caveats:** etcd was driven through its JSON HTTP gateway rather than native gRPC, so its numbers are
   likely conservative. All processes shared one machine and loopback networking, and Windows fsync
   latency dominates single-client writes for both systems.
@@ -210,7 +210,7 @@ src/
   bin/
     raftkv-server.rs    Cluster node (tokio + TCP)
     raftkv-cli.rs       Command-line client
-    raftkv-bench.rs     Load generator (raftkv or etcd)
+    raftkv-bench.rs     Load generator (RaftKV or etcd)
     raftkv-sim.rs       Simulator runner and seed replay
     raftkv-single.rs    Single-node server (no replication)
 tests/                  Integration tests (simulated and multi-process)
