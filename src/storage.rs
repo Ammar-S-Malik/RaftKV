@@ -38,6 +38,15 @@ pub trait Disk {
     /// log entries (the ones after the snapshot). Durable when it returns.
     fn save_snapshot(&mut self, snapshot: &Snapshot, hs: &HardState, log: &[Entry]);
 
+    /// Log compaction: like `save_snapshot`, but it may finish later, in the
+    /// background. Until it does, what's stored stays exactly as it was (the
+    /// whole log, which the snapshot only summarizes), and later writes are
+    /// kept as usual. Use it when the snapshot holds nothing that isn't already
+    /// in the log; a snapshot from the leader must use `save_snapshot`.
+    fn compact(&mut self, snapshot: &Snapshot, hs: &HardState, log: &[Entry]) {
+        self.save_snapshot(snapshot, hs, log);
+    }
+
     fn sync(&mut self) {}
 }
 
@@ -56,6 +65,8 @@ struct DiskState {
 enum Write {
     HardState(HardState),
     Entries(Vec<Entry>),
+    /// A compaction: the snapshot replaces every entry it covers.
+    Compact(Snapshot),
 }
 
 impl DiskState {
@@ -66,6 +77,10 @@ impl DiskState {
                 let first = entries[0].index;
                 self.log.retain(|e| e.index < first);
                 self.log.extend(entries);
+            }
+            Write::Compact(snapshot) => {
+                self.log.retain(|e| e.index > snapshot.last_index);
+                self.snapshot = Some(snapshot);
             }
         }
     }
@@ -100,12 +115,16 @@ impl MemDisk {
 
     /// The machine lost power. The oldest `keep` unsynced writes happened to reach
     /// the disk anyway (a log is written in order, so only a prefix can survive);
-    /// everything after them is gone.
-    pub fn crash(&self, keep: usize) {
+    /// everything after them is gone. Compactions among those survivors only
+    /// count if `compactions_finished` (a background compaction may not have
+    /// been swapped in yet; skipping one just leaves the longer log).
+    pub fn crash(&self, keep: usize, compactions_finished: bool) {
         let mut s = self.inner.lock().unwrap();
         let pending = std::mem::take(&mut s.unsynced);
         for w in pending.into_iter().take(keep) {
-            s.apply(w);
+            if compactions_finished || !matches!(w, Write::Compact(_)) {
+                s.apply(w);
+            }
         }
     }
 }
@@ -125,6 +144,10 @@ impl Disk for MemDisk {
         s.hs = hs.clone();
         s.log = log.to_vec();
         s.unsynced.clear();
+    }
+
+    fn compact(&mut self, snapshot: &Snapshot, _hs: &HardState, _log: &[Entry]) {
+        self.inner.lock().unwrap().unsynced.push(Write::Compact(snapshot.clone()));
     }
 
     fn save_hard_state(&mut self, hs: &HardState) {
@@ -168,6 +191,16 @@ pub struct FileDisk {
     wal: Wal,
     dirty: bool,
     loaded: Option<(HardState, Option<Snapshot>, Vec<Entry>)>,
+    /// A compaction being written in the background, if any.
+    compaction: Option<Compaction>,
+}
+
+/// A replacement log being written on another thread, plus every record that
+/// has been appended to the current log since it started (those go on the end
+/// of the new file before it's swapped in).
+struct Compaction {
+    writer: std::thread::JoinHandle<io::Result<u64>>,
+    tail: Vec<Vec<u8>>,
 }
 
 impl FileDisk {
@@ -194,7 +227,7 @@ impl FileDisk {
                 }
             }
         }
-        Ok(FileDisk { wal, dirty: false, loaded: Some((hs, snapshot, log)) })
+        Ok(FileDisk { wal, dirty: false, loaded: Some((hs, snapshot, log)), compaction: None })
     }
 
     /// Size of the log file in bytes.
@@ -206,6 +239,33 @@ impl FileDisk {
         let bytes = serde_json::to_vec(rec).expect("record serializes");
         self.wal.append(&bytes).expect("write to the Raft log failed");
         self.dirty = true;
+        if let Some(c) = &mut self.compaction {
+            c.tail.push(bytes);
+        }
+    }
+
+    /// Whether a background compaction is still being written.
+    pub fn compacting(&self) -> bool {
+        self.compaction.is_some()
+    }
+
+    /// If the background compaction has finished writing, put the records that
+    /// arrived since on its end and swap it in. With `wait`, block until it's
+    /// done. Only called right after the current log was synced, so the new
+    /// file ends up holding everything the old one did.
+    fn finish_compaction(&mut self, wait: bool) {
+        let Some(c) = &self.compaction else { return };
+        if !wait && !c.writer.is_finished() {
+            return;
+        }
+        let c = self.compaction.take().unwrap();
+        let size = c
+            .writer
+            .join()
+            .expect("compaction thread panicked")
+            .expect("writing the compacted Raft log failed");
+        let tmp = self.wal.temp_path();
+        self.wal.replace_with(&tmp, size, &c.tail).expect("swapping in the compacted Raft log failed");
     }
 }
 
@@ -220,6 +280,11 @@ impl Disk for FileDisk {
     /// rename it over the old one). A crash at any point leaves either the old
     /// file or the new one, never a mix.
     fn save_snapshot(&mut self, snapshot: &Snapshot, hs: &HardState, log: &[Entry]) {
+        // A background compaction would be overwritten by this anyway, but its
+        // thread uses the same temp file: let it finish first.
+        if let Some(c) = self.compaction.take() {
+            let _ = c.writer.join();
+        }
         let mut records = vec![
             serde_json::to_vec(&Record::Snapshot(snapshot.clone())).expect("serializes"),
             serde_json::to_vec(&Record::HardState(hs.clone())).expect("serializes"),
@@ -229,6 +294,30 @@ impl Disk for FileDisk {
         }
         self.wal.rewrite(records).expect("rewriting the Raft log for a snapshot failed");
         self.dirty = false;
+    }
+
+    /// Write the compacted log (snapshot, hard state, the entries after the
+    /// snapshot) to a new file on another thread, so the node isn't held up by
+    /// a large write and fsync. Meanwhile everything still goes to the current
+    /// log, which stays complete; a later `sync` swaps the new file in. If a
+    /// compaction is already running, this one is skipped (the next covers it).
+    fn compact(&mut self, snapshot: &Snapshot, hs: &HardState, log: &[Entry]) {
+        if self.compaction.is_some() {
+            return;
+        }
+        let (snapshot, hs, log) = (snapshot.clone(), hs.clone(), log.to_vec());
+        let tmp = self.wal.temp_path();
+        let writer = std::thread::spawn(move || {
+            let mut records = vec![
+                serde_json::to_vec(&Record::Snapshot(snapshot)).expect("serializes"),
+                serde_json::to_vec(&Record::HardState(hs)).expect("serializes"),
+            ];
+            if !log.is_empty() {
+                records.push(serde_json::to_vec(&Record::Entries(log)).expect("serializes"));
+            }
+            Wal::write_file(&tmp, records)
+        });
+        self.compaction = Some(Compaction { writer, tail: Vec::new() });
     }
 
     fn save_hard_state(&mut self, hs: &HardState) {
@@ -245,6 +334,17 @@ impl Disk for FileDisk {
         if self.dirty {
             self.wal.sync().expect("fsync of the Raft log failed");
             self.dirty = false;
+        }
+        self.finish_compaction(false);
+    }
+}
+
+impl Drop for FileDisk {
+    /// Don't leave a finished compaction unused on a clean shutdown.
+    fn drop(&mut self) {
+        if self.compaction.is_some() && !std::thread::panicking() {
+            self.sync();
+            self.finish_compaction(true);
         }
     }
 }
@@ -279,7 +379,7 @@ mod tests {
         // Crash an independent copy of the disk, keeping `keep` unsynced writes.
         let after = |keep| {
             let mut copy = MemDisk { inner: Arc::new(Mutex::new(disk.inner.lock().unwrap().clone())) };
-            copy.crash(keep);
+            copy.crash(keep, true);
             copy.load()
         };
         // Nothing survives: back to the last sync.
@@ -300,7 +400,7 @@ mod tests {
         disk.append_entries(&[entry(1, 1)]);
         let snap = Snapshot { last_index: 1, last_term: 1, data: "{}".into() };
         disk.save_snapshot(&snap, &HardState { term: 1, voted_for: None }, &[]);
-        disk.crash(0);
+        disk.crash(0, true);
         let (_, s, log) = disk.load();
         assert_eq!(s, Some(snap));
         assert!(log.is_empty());
@@ -324,6 +424,64 @@ mod tests {
         assert_eq!(hs, HardState { term: 4, voted_for: None });
         assert_eq!(snap, None);
         assert_eq!(log, vec![entry(1, 1), entry(2, 3)]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn background_compaction_keeps_writes_made_while_it_runs() {
+        let d = dir("bg-compact");
+        let snap = Snapshot { last_index: 900, last_term: 1, data: "{}".into() };
+        {
+            let mut disk = FileDisk::open(&d).unwrap();
+            disk.load();
+            disk.append_entries(&(1..=1000).map(|i| entry(i, 1)).collect::<Vec<_>>());
+            disk.sync();
+            let big = disk.size();
+            let tail: Vec<Entry> = (901..=1000).map(|i| entry(i, 1)).collect();
+            disk.compact(&snap, &HardState { term: 1, voted_for: Some(1) }, &tail);
+            assert!(disk.compacting());
+            // The node carries on while the new file is written.
+            disk.append_entries(&[entry(1001, 2)]);
+            disk.save_hard_state(&HardState { term: 2, voted_for: Some(3) });
+            disk.append_entries(&[entry(1002, 2)]);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while disk.compacting() {
+                assert!(std::time::Instant::now() < deadline, "compaction never finished");
+                disk.sync();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(disk.size() < big, "compaction should shrink the file");
+            disk.append_entries(&[entry(1003, 2)]);
+            disk.sync();
+        }
+        let (hs, s, log) = FileDisk::open(&d).unwrap().load();
+        assert_eq!(hs, HardState { term: 2, voted_for: Some(3) });
+        assert_eq!(s, Some(snap));
+        assert_eq!(log.first().map(|e| e.index), Some(901));
+        assert_eq!(log.last(), Some(&entry(1003, 2)));
+        assert_eq!(log.len(), 103);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn crash_before_a_compaction_is_swapped_in_keeps_the_old_log() {
+        let d = dir("bg-crash");
+        {
+            let mut disk = FileDisk::open(&d).unwrap();
+            disk.load();
+            disk.append_entries(&(1..=50).map(|i| entry(i, 1)).collect::<Vec<_>>());
+            disk.sync();
+            let snap = Snapshot { last_index: 40, last_term: 1, data: "{}".into() };
+            disk.compact(&snap, &HardState::default(), &(41..=50).map(|i| entry(i, 1)).collect::<Vec<_>>());
+            disk.append_entries(&[entry(51, 1)]);
+            // Power cut: nothing more runs, not even Drop. (The append above was
+            // never synced; the OS still has it, so it shows up on reopen.)
+            std::mem::forget(disk);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200)); // Let the orphaned writer finish.
+        let (_, s, log) = FileDisk::open(&d).unwrap().load();
+        assert_eq!(s, None, "the compacted file was never swapped in");
+        assert_eq!(log.len(), 51);
         std::fs::remove_dir_all(&d).ok();
     }
 

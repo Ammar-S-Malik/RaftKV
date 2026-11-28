@@ -4,12 +4,17 @@
 //!   away ("not the leader") instead of leaving them hanging.
 //! - A leader cut off from everyone never learns it was replaced, so a request
 //!   it can't commit gets an error after `--request-timeout-ms`.
+//! - Compaction now writes its new file in the background. Nodes that compact
+//!   every few hundred entries and get force-killed mid-run must still lose no
+//!   acknowledged write.
 
 use raftkv::client::{Client, ClusterClient};
 use raftkv::protocol::{Call, Request, Response};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,6 +35,10 @@ fn free_port() -> u16 {
 fn temp_dir(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     std::env::temp_dir().join(format!("raftkv-{name}-{}-{nanos}", std::process::id()))
+}
+
+fn peers_of(addrs: &[String]) -> String {
+    addrs.iter().enumerate().map(|(i, a)| format!("{}={a}", i + 1)).collect::<Vec<_>>().join(",")
 }
 
 fn start(id: u64, peers: &str, dir: &Path, extra: &[&str]) -> Node {
@@ -55,7 +64,7 @@ impl Cluster {
     fn start(name: &str, extra: &[&str]) -> Cluster {
         let dir = temp_dir(name);
         let addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
-        let peers = addrs.iter().enumerate().map(|(i, a)| format!("{}={a}", i + 1)).collect::<Vec<_>>().join(",");
+        let peers = peers_of(&addrs);
         let nodes = (1..=3).map(|id| Some(start(id, &peers, &dir, extra))).collect();
         Cluster { addrs, dir, nodes }
     }
@@ -133,7 +142,7 @@ fn leader_that_steps_down_answers_waiting_clients_at_once() {
     for &f in &followers {
         addrs[(f - 1) as usize] = format!("127.0.0.1:{}", free_port());
     }
-    let peers = addrs.iter().enumerate().map(|(i, a)| format!("{}={a}", i + 1)).collect::<Vec<_>>().join(",");
+    let peers = peers_of(&addrs);
     for &f in &followers {
         cluster.restart_with(f, &peers, &extra);
     }
@@ -163,4 +172,58 @@ fn cut_off_leader_gives_up_after_the_request_timeout() {
         other => panic!("expected a timeout error, got {other:?}"),
     }
     assert!(took >= Duration::from_millis(1400) && took < Duration::from_secs(5), "took {took:?}");
+}
+
+#[test]
+fn background_compaction_survives_kill_9_under_load() {
+    let extra = ["--snapshot-every", "200"];
+    let mut cluster = Cluster::start("compact-kill", &extra);
+    cluster.leader();
+    let peers = peers_of(&cluster.addrs);
+
+    // Writers record every write the cluster acknowledged.
+    let acked: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..8)
+        .map(|w| {
+            let (addrs, acked, stop) = (cluster.addrs.clone(), acked.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut c = ClusterClient::new(addrs);
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let (key, value) = (format!("w{w}-{}", n % 300), format!("v{n}"));
+                    if let Ok(Response::Value(_)) = c.put(&key, &value) {
+                        acked.lock().unwrap().insert(key, value);
+                    }
+                    n += 1;
+                }
+            })
+        })
+        .collect();
+
+    // Force-kill the leader, then a follower, letting each come back, while
+    // every node keeps compacting every 200 entries.
+    for round in 0..4 {
+        thread::sleep(Duration::from_millis(800));
+        let leader = cluster.leader();
+        let victim = if round % 2 == 0 { leader } else { leader % 3 + 1 };
+        cluster.kill(victim);
+        thread::sleep(Duration::from_millis(400));
+        cluster.restart_with(victim, &peers, &extra);
+    }
+    thread::sleep(Duration::from_millis(800));
+    stop.store(true, Ordering::Relaxed);
+    for w in writers {
+        w.join().unwrap();
+    }
+
+    let acked = acked.lock().unwrap();
+    let statuses: Vec<_> = cluster.addrs.iter().filter_map(|a| ClusterClient::status(a).ok()).collect();
+    eprintln!("{} keys acknowledged; snapshot indexes {:?}", acked.len(), statuses.iter().map(|s| s.snapshot_index).collect::<Vec<_>>());
+    assert!(acked.len() > 500, "too few writes to mean anything");
+    assert!(statuses.iter().any(|s| s.snapshot_index > 0), "nobody compacted");
+    let mut c = ClusterClient::new(cluster.addrs.clone());
+    for (key, value) in acked.iter() {
+        assert_eq!(c.get(key).unwrap(), Response::Value(Some(value.clone())), "key {key}");
+    }
 }

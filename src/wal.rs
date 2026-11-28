@@ -91,30 +91,70 @@ impl Wal {
         self.size
     }
 
-    /// Atomically replace the whole log with `records` (used later by log compaction).
+    /// Atomically replace the whole log with `records` (used by log compaction).
     /// Writes a temp file, fsyncs it, then renames it over the old log.
     pub fn rewrite<I, R>(&mut self, records: I) -> io::Result<()>
     where
         I: IntoIterator<Item = R>,
         R: AsRef<[u8]>,
     {
-        let tmp = self.path.with_extension("tmp");
+        let tmp = self.temp_path();
+        let size = Wal::write_file(&tmp, records)?;
+        self.replace_with(&tmp, size, std::iter::empty::<&[u8]>())
+    }
+
+    /// Where a replacement log is built before it's renamed over this one.
+    pub fn temp_path(&self) -> PathBuf {
+        self.path.with_extension("tmp")
+    }
+
+    /// Write `records` to a new file at `path` and fsync it. Returns its size.
+    /// Touches nothing else, so it can run on another thread while this log
+    /// keeps taking appends.
+    pub fn write_file<I, R>(path: &Path, records: I) -> io::Result<u64>
+    where
+        I: IntoIterator<Item = R>,
+        R: AsRef<[u8]>,
+    {
         let mut size = 0u64;
+        let mut w = BufWriter::new(File::create(path)?);
+        let mut rec = Vec::new();
+        for r in records {
+            rec.clear();
+            frame(r.as_ref(), &mut rec);
+            w.write_all(&rec)?;
+            size += rec.len() as u64;
+        }
+        let f = w.into_inner().map_err(|e| e.into_error())?;
+        f.sync_all()?;
+        Ok(size)
+    }
+
+    /// Finish a replacement built with `write_file`: append `tail` (records
+    /// that reached this log while the new file was being written), fsync, and
+    /// rename it over this log. A crash at any point leaves either the old log
+    /// or the complete new one.
+    pub fn replace_with<I, R>(&mut self, tmp: &Path, size: u64, tail: I) -> io::Result<()>
+    where
+        I: IntoIterator<Item = R>,
+        R: AsRef<[u8]>,
+    {
+        let mut size = size;
         {
-            let mut w = BufWriter::new(File::create(&tmp)?);
-            let mut rec = Vec::new();
-            for r in records {
-                rec.clear();
-                frame(r.as_ref(), &mut rec);
-                w.write_all(&rec)?;
-                size += rec.len() as u64;
+            let mut f = OpenOptions::new().append(true).open(tmp)?;
+            let mut buf = Vec::new();
+            for r in tail {
+                frame(r.as_ref(), &mut buf);
             }
-            let f = w.into_inner().map_err(|e| e.into_error())?;
-            f.sync_all()?;
+            if !buf.is_empty() {
+                f.write_all(&buf)?;
+                f.sync_all()?;
+                size += buf.len() as u64;
+            }
         }
         // Close the old handle first so the rename can replace it on every platform.
         self.file = None;
-        std::fs::rename(&tmp, &self.path)?;
+        std::fs::rename(tmp, &self.path)?;
         #[cfg(unix)]
         if let Some(dir) = self.path.parent() {
             File::open(dir)?.sync_all()?;

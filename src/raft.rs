@@ -732,8 +732,9 @@ impl RaftNode {
         let data = serde_json::to_string(&self.kv).expect("the map serializes");
         self.log.drain(..(index - self.snapshot.last_index) as usize);
         self.snapshot = Snapshot { last_index: index, last_term, data };
-        self.disk.save_snapshot(&self.snapshot, &self.hs, &self.log);
-        self.durable = self.last_index();
+        // Everything the snapshot covers is already in the log on disk, so the
+        // disk may write it in the background. Nothing new is made durable here.
+        self.disk.compact(&self.snapshot, &self.hs, &self.log);
     }
 
     /// Feed newly committed entries into the key-value map, in order.

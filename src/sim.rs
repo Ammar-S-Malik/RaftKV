@@ -148,6 +148,30 @@ impl SimReport {
     pub fn passed(&self) -> bool {
         self.violations.is_empty()
     }
+
+    /// The report for a run cut short by a panic.
+    fn panicked(seed: u64, violation: String) -> SimReport {
+        SimReport {
+            seed,
+            violations: vec![violation],
+            terms_with_leader: 0,
+            highest_term: 0,
+            final_leader: None,
+            proposals: 0,
+            committed: 0,
+            applies_checked: 0,
+            ops_ok: 0,
+            ops_unknown: 0,
+            retries: 0,
+            crashes: 0,
+            mid_step_crashes: 0,
+            snapshots_installed: 0,
+            snapshots_sent: 0,
+            linearizable: None,
+            messages_delivered: 0,
+            trace_hash: 0,
+        }
+    }
 }
 
 /// Anything travelling over the simulated network.
@@ -429,7 +453,8 @@ impl Sim {
         // the rest is lost.
         let unsynced = self.disks[i].unsynced();
         let keep = if unsynced == 0 { 0 } else { self.rng.gen_range(0..=unsynced) };
-        self.disks[i].crash(keep);
+        let compactions_finished = unsynced == 0 || self.rng.gen_bool(0.5);
+        self.disks[i].crash(keep, compactions_finished);
         self.up[i] = false;
         self.crashes += 1;
         self.pending[i].clear();
@@ -816,6 +841,22 @@ impl Sim {
 }
 
 /// Run many seeds in parallel across all CPU cores. Returns every report.
+/// Run one seed. A node that panics (one of its own internal checks failed)
+/// counts as a violation for that seed, rather than stopping every other run.
+fn run_one(seed: u64, cfg: SimConfig) -> SimReport {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Sim::new(cfg).run())) {
+        Ok(report) => report,
+        Err(e) => {
+            let msg = e
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            SimReport::panicked(seed, format!("a node panicked: {msg}"))
+        }
+    }
+}
+
 pub fn run_seeds(seeds: std::ops::Range<u64>, make: impl Fn(u64) -> SimConfig + Sync) -> Vec<SimReport> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) as u64;
     let (start, len) = (seeds.start, seeds.end - seeds.start);
@@ -826,7 +867,7 @@ pub fn run_seeds(seeds: std::ops::Range<u64>, make: impl Fn(u64) -> SimConfig + 
                 s.spawn(move || {
                     (start + t..start + len)
                         .step_by(threads as usize)
-                        .map(|seed| Sim::new(make(seed)).run())
+                        .map(|seed| run_one(seed, make(seed)))
                         .collect::<Vec<_>>()
                 })
             })
