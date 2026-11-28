@@ -135,6 +135,8 @@ pub struct SimReport {
     pub mid_step_crashes: u64,
     /// Snapshots a leader sent to a follower that was too far behind for entries.
     pub snapshots_installed: u64,
+    /// Snapshot messages leaders sent (each one carries the whole map).
+    pub snapshots_sent: u64,
     /// `Some(true)` linearizable, `Some(false)` not, `None` checker out of budget.
     pub linearizable: Option<bool>,
     pub messages_delivered: u64,
@@ -198,6 +200,7 @@ pub struct Sim {
     crashes: u64,
     mid_step_crashes: u64,
     snapshots_installed: u64,
+    snapshots_sent: u64,
     /// Messages in flight, keyed by (delivery time, sequence number).
     in_flight: BTreeMap<(u64, u64), NetMsg>,
     next_seq: u64,
@@ -269,6 +272,7 @@ impl Sim {
             crashes: 0,
             mid_step_crashes: 0,
             snapshots_installed: 0,
+            snapshots_sent: 0,
             cfg,
             rng,
             now: 0,
@@ -315,6 +319,7 @@ impl Sim {
             crashes: self.crashes,
             mid_step_crashes: self.mid_step_crashes,
             snapshots_installed: self.snapshots_installed,
+            snapshots_sent: self.snapshots_sent,
             linearizable,
             messages_delivered: self.delivered,
             trace_hash: self.trace_hash,
@@ -590,6 +595,9 @@ impl Sim {
     // ----- The network ----------------------------------------------------
 
     fn send(&mut self, msg: NetMsg) {
+        if let NetMsg::Raft(Envelope { msg: Message::InstallSnapshot { .. }, .. }) = &msg {
+            self.snapshots_sent += 1;
+        }
         let lossy = !self.calm();
         if lossy && self.rng.gen_bool(self.cfg.drop_rate) {
             return;

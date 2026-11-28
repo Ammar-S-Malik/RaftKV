@@ -106,6 +106,7 @@ fn main() {
     let mid_step: u64 = reports.iter().map(|r| r.mid_step_crashes).sum();
     let unchecked = reports.iter().filter(|r| r.linearizable.is_none()).count();
     let snapshots: u64 = reports.iter().map(|r| r.snapshots_installed).sum();
+    let snapshots_sent: u64 = reports.iter().map(|r| r.snapshots_sent).sum();
     println!(
         "{seeds} seeds in {:.1}s: {} passed, {} failed",
         t.elapsed().as_secs_f64(),
@@ -114,7 +115,7 @@ fn main() {
     );
     println!(
         "  {terms} elected terms, {committed} entries committed, {applies} applies checked, {crashes} crashes ({mid_step} mid-step), \
-         {snapshots} snapshots installed"
+         {snapshots} snapshots installed ({snapshots_sent} sent)"
     );
     println!(
         "  {ops} client operations checked for linearizability ({unknown} never answered), \

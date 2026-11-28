@@ -20,6 +20,11 @@ pub type Index = u64;
 /// Most entries a leader puts in one AppendEntries message.
 const MAX_BATCH: usize = 64;
 
+/// A snapshot carries the whole map, so once one is on its way to a follower
+/// the leader doesn't send another until the follower answers or this many
+/// ticks pass (in case it was lost). About a second with 10 ms ticks.
+const SNAPSHOT_RETRY_TICKS: u64 = 100;
+
 /// What a log entry carries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Payload {
@@ -181,6 +186,11 @@ pub struct RaftNode {
     /// Highest index already sent to each follower (lets new entries stream
     /// out without resending everything that's still in flight).
     sent_index: BTreeMap<NodeId, Index>,
+    /// Followers with a snapshot on its way to them: the snapshot's index and
+    /// the tick it was sent at.
+    snapshot_in_flight: BTreeMap<NodeId, (Index, u64)>,
+    /// Ticks since this node started (a clock for the retry above).
+    ticks: u64,
     /// New entries were proposed and need to go out.
     pending_broadcast: bool,
     /// Highest log index known to be safely on this node's disk (fsynced).
@@ -228,6 +238,8 @@ impl RaftNode {
             next_index: BTreeMap::new(),
             match_index: BTreeMap::new(),
             sent_index: BTreeMap::new(),
+            snapshot_in_flight: BTreeMap::new(),
+            ticks: 0,
             pending_broadcast: false,
             durable,
             rng,
@@ -359,6 +371,7 @@ impl RaftNode {
 
     /// Advance this node's clock by one tick.
     pub fn tick(&mut self) {
+        self.ticks += 1;
         match self.role {
             Role::Leader => {
                 self.heartbeat_elapsed += 1;
@@ -483,6 +496,7 @@ impl RaftNode {
         self.role = Role::Leader;
         self.leader = Some(self.cfg.id);
         self.heartbeat_elapsed = 0;
+        self.snapshot_in_flight.clear();
         let last = self.last_index();
         for &p in &self.peers {
             self.next_index.insert(p, last + 1);
@@ -534,8 +548,14 @@ impl RaftNode {
     /// snapshot if those entries have already been folded into it.
     fn send_append(&mut self, peer: NodeId, from: Index) {
         if from <= self.snapshot.last_index {
+            if let Some(&(_, sent_at)) = self.snapshot_in_flight.get(&peer) {
+                if self.ticks - sent_at < SNAPSHOT_RETRY_TICKS {
+                    return; // One is already on its way; don't send the whole map again.
+                }
+            }
             let s = self.sent_index.entry(peer).or_insert(0);
             *s = (*s).max(self.snapshot.last_index);
+            self.snapshot_in_flight.insert(peer, (self.snapshot.last_index, self.ticks));
             let snapshot = self.snapshot.clone();
             return self.send(peer, Message::InstallSnapshot { snapshot });
         }
@@ -558,6 +578,9 @@ impl RaftNode {
             let m = self.match_index.entry(peer).or_insert(0);
             *m = (*m).max(match_index);
             let m = *m;
+            if self.snapshot_in_flight.get(&peer).is_some_and(|&(index, _)| m >= index) {
+                self.snapshot_in_flight.remove(&peer); // It arrived (or wasn't needed).
+            }
             self.next_index.insert(peer, m + 1);
             if self.sent_index[&peer] < m {
                 self.sent_index.insert(peer, m);
@@ -926,6 +949,52 @@ mod tests {
         nodes[f] = RaftNode::new(cfg((f + 1) as NodeId), Box::new(disks[f].clone()));
         assert_eq!(nodes[f].last_applied(), snap);
         assert_eq!(nodes[f].kv().len(), 13);
+    }
+
+    #[test]
+    fn snapshot_is_not_resent_while_one_is_in_flight() {
+        let cfg = |id: NodeId| {
+            let mut c = Config::new(id, vec![1, 2, 3], id);
+            c.snapshot_every = 10;
+            c
+        };
+        let mut nodes: Vec<RaftNode> = (1..=3).map(|id| RaftNode::new(cfg(id), Box::new(MemDisk::new()))).collect();
+        run(&mut nodes, 100);
+        let l = leader(&nodes);
+        let f = ((l + 1) % 3) as NodeId + 1;
+        // Everything sent to the follower is lost, so it never answers. Count
+        // the snapshots the leader keeps trying to send it.
+        let mut snapshots_to_f = 0;
+        for i in 0..300u64 {
+            if i < 30 {
+                nodes[l].propose(9, i, put("k", &format!("v{i}"))).unwrap();
+            }
+            let mut msgs = Vec::new();
+            for (j, n) in nodes.iter_mut().enumerate() {
+                if j as NodeId + 1 != f {
+                    n.tick();
+                    msgs.extend(n.take_messages());
+                }
+            }
+            let mut queue = msgs;
+            while !queue.is_empty() {
+                let mut next = Vec::new();
+                for env in queue {
+                    if env.to == f {
+                        snapshots_to_f += matches!(env.msg, Message::InstallSnapshot { .. }) as u32;
+                        continue;
+                    }
+                    let to = &mut nodes[(env.to - 1) as usize];
+                    to.step(env);
+                    next.extend(to.take_messages());
+                }
+                queue = next;
+            }
+        }
+        assert!(nodes[l].snapshot_index() >= 20);
+        // Heartbeats go out every 5 ticks, so re-sending on each would be ~50
+        // copies. One per SNAPSHOT_RETRY_TICKS (100) is about 3.
+        assert!((1..=4).contains(&snapshots_to_f), "sent {snapshots_to_f} snapshots");
     }
 
     #[test]
