@@ -4,5 +4,6 @@ pub mod client;
 pub mod kv;
 pub mod protocol;
 pub mod raft;
+pub mod sim;
 pub mod storage;
 pub mod wal;

@@ -77,13 +77,16 @@ pub struct Config {
     pub heartbeat_interval: u64,
     /// Seed for this node's random election timeouts.
     pub seed: u64,
+    /// TESTING ONLY. Breaks the one-vote-per-term rule, so the simulator's
+    /// checks can be shown to catch a real safety bug. Never set in production.
+    pub bug_vote_twice: bool,
 }
 
 impl Config {
     /// Defaults assume one tick is about 10 ms: elections after 150 to 300 ms
     /// of silence, heartbeats every 50 ms.
     pub fn new(id: NodeId, nodes: Vec<NodeId>, seed: u64) -> Self {
-        Config { id, nodes, election_timeout: (15, 30), heartbeat_interval: 5, seed }
+        Config { id, nodes, election_timeout: (15, 30), heartbeat_interval: 5, seed, bug_vote_twice: false }
     }
 }
 
@@ -272,7 +275,7 @@ impl RaftNode {
         // (its first request or our first answer may have been lost).
         let vote_ok = match self.hs.voted_for {
             None => true,
-            Some(c) => c == candidate,
+            Some(c) => c == candidate || self.cfg.bug_vote_twice,
         };
         let granted = log_ok && vote_ok;
         if granted {
