@@ -25,7 +25,7 @@ use raftkv::storage::FileDisk;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
@@ -46,19 +46,21 @@ struct Args {
     listen: Option<String>,
     data: PathBuf,
     snapshot_every: u64,
+    request_timeout: Duration,
 }
 
 fn usage(err: &str) -> ! {
     if !err.is_empty() {
         eprintln!("error: {err}");
     }
-    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR] [--snapshot-every N]");
+    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR] [--snapshot-every N] [--request-timeout-ms N]");
     std::process::exit(2);
 }
 
 fn parse_args() -> Args {
     let (mut id, mut peers, mut listen, mut data) = (None, BTreeMap::new(), None, None);
     let mut snapshot_every = 10_000u64;
+    let mut request_timeout = Duration::from_secs(5);
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().unwrap_or_else(|| usage(&format!("{flag} needs a value")));
@@ -76,6 +78,10 @@ fn parse_args() -> Args {
             "--snapshot-every" => {
                 snapshot_every = value().parse().unwrap_or_else(|_| usage("--snapshot-every must be a number"))
             }
+            "--request-timeout-ms" => {
+                let ms = value().parse().unwrap_or_else(|_| usage("--request-timeout-ms must be a number"));
+                request_timeout = Duration::from_millis(ms);
+            }
             "-h" | "--help" => usage(""),
             other => usage(&format!("unknown argument {other}")),
         }
@@ -85,7 +91,7 @@ fn parse_args() -> Args {
         usage("--peers must include this node's own id and address");
     }
     let data = data.unwrap_or_else(|| PathBuf::from(format!("data/n{id}")));
-    Args { id, peers, listen, data, snapshot_every }
+    Args { id, peers, listen, data, snapshot_every, request_timeout }
 }
 
 /// Everything the driver reacts to.
@@ -135,7 +141,7 @@ async fn main() -> std::io::Result<()> {
     log(id, format!("listening on {listen}"));
     tokio::spawn(accept_loop(listener, events_tx));
 
-    driver(node, events_rx, outboxes, args.peers).await;
+    driver(node, events_rx, outboxes, args.peers, args.request_timeout).await;
     Ok(())
 }
 
@@ -145,12 +151,15 @@ async fn driver(
     mut events: mpsc::UnboundedReceiver<Event>,
     outboxes: BTreeMap<NodeId, mpsc::Sender<Envelope>>,
     addrs: BTreeMap<NodeId, String>,
+    request_timeout: Duration,
 ) {
     let id = node.id();
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Client requests waiting for their log entry to be applied.
-    let mut waiting: BTreeMap<Index, (Term, oneshot::Sender<Response>)> = BTreeMap::new();
+    // Client requests waiting for their log entry to be applied, with the time
+    // to give up on them. Later indexes were proposed later, so the deadlines
+    // are in order too.
+    let mut waiting: BTreeMap<Index, (Term, Instant, oneshot::Sender<Response>)> = BTreeMap::new();
     let mut last_role = (node.role(), node.term());
 
     loop {
@@ -180,7 +189,7 @@ async fn driver(
                     }
                     Some(cmd) => match node.propose(call.client, call.seq, cmd) {
                         Some((index, term)) => {
-                            waiting.insert(index, (term, reply));
+                            waiting.insert(index, (term, Instant::now() + request_timeout, reply));
                         }
                         None => {
                             let leader = node.leader().filter(|&l| l != id).and_then(|l| addrs.get(&l).cloned());
@@ -201,7 +210,7 @@ async fn driver(
 
         // 4. Answer clients whose commands have now been applied.
         for applied in node.take_applied() {
-            if let Some((term, reply)) = waiting.remove(&applied.index) {
+            if let Some((term, _, reply)) = waiting.remove(&applied.index) {
                 let resp = if term == applied.term {
                     Response::Value(applied.result)
                 } else {
@@ -218,10 +227,32 @@ async fn driver(
             let done = node.last_applied();
             let skipped: Vec<Index> = waiting.range(..=done).map(|(&i, _)| i).collect();
             for i in skipped {
-                if let Some((_, reply)) = waiting.remove(&i) {
+                if let Some((_, _, reply)) = waiting.remove(&i) {
                     let _ = reply.send(Response::Error("state replaced by a snapshot; retry".into()));
                 }
             }
+        }
+
+        // 5. No longer the leader: whatever is still waiting may never be
+        // applied here. Send those clients to the new leader now rather than
+        // leaving them hanging. If an entry does commit later anyway, the retry
+        // gets its saved answer instead of running it twice.
+        if node.role() != Role::Leader && !waiting.is_empty() {
+            let leader = node.leader().filter(|&l| l != id).and_then(|l| addrs.get(&l).cloned());
+            for (_, (_, _, reply)) in std::mem::take(&mut waiting) {
+                let _ = reply.send(Response::NotLeader { leader: leader.clone() });
+            }
+        }
+        // A leader that has lost touch with the others never finds out that it
+        // was replaced, and its entries never commit. Give up on requests that
+        // have waited too long; the client retries elsewhere, safely.
+        let now = Instant::now();
+        while let Some(entry) = waiting.first_entry() {
+            if entry.get().1 > now {
+                break;
+            }
+            let (_, _, reply) = entry.remove();
+            let _ = reply.send(Response::Error("timed out waiting for the entry to commit; retry".into()));
         }
 
         if (node.role(), node.term()) != last_role {
