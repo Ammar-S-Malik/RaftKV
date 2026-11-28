@@ -20,10 +20,10 @@ node replays that log into its own in-memory key-value map.
 
 | Phase | What gets built | Done when | Status |
 |---|---|---|---|
-| 1 | Single-node store: get/put/delete, client protocol, write-ahead log with `fsync` | It survives `kill -9` without losing acknowledged writes | ✅ Done |
-| 2 | Raft leader election, run in a deterministic simulator | Exactly one leader per term, across 10,000 random seeds | ✅ Done |
-| 3 | Log replication and commit | Every node applies the same commands in the same order, under message loss | ✅ Done |
-| 4 | Linearizability checker plus fault injection: partitions, crashes, restarts | Thousands of seeded runs with no violations, and any failing seed replays exactly | ⏳ Next |
+| 1 | Single-node store: get/put/delete, client protocol, write-ahead log with `fsync` | It survives `kill -9` without losing acknowledged writes | Done |
+| 2 | Raft leader election, run in a deterministic simulator | Exactly one leader per term, across 10,000 random seeds | Done |
+| 3 | Log replication and commit | Every node applies the same commands in the same order, under message loss | Done |
+| 4 | Linearizability checker plus fault injection: partitions, crashes, restarts | Thousands of seeded runs with no violations, and any failing seed replays exactly | Next |
 | 5 | Real networked cluster with tokio and TCP, a CLI client, Docker Compose 3-node setup | You can kill the leader mid-benchmark and the cluster recovers | |
 | 6 | Snapshots and log compaction, then benchmarks against etcd on the same hardware | A throughput and latency table | |
 | Stretch | Fast reads through leader leases, membership changes, sharding with multiple Raft groups | | |
