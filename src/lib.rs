@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod kv;
+pub mod linearizability;
 pub mod protocol;
 pub mod raft;
 pub mod sim;
