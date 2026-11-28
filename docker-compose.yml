@@ -1,0 +1,56 @@
+# A 3-node raftkv cluster.
+#
+#   docker compose up -d --build                      start the cluster
+#   docker compose run --rm cli status                see who's leader
+#   docker compose run --rm cli put color blue        write
+#   docker compose run --rm cli get color             read
+#   docker compose run --rm bench                     30-second benchmark
+#   docker compose kill n2                            force-kill a node (SIGKILL)
+#   docker compose start n2                           bring it back
+#   docker compose down -v                            stop and delete the data
+#
+# Nodes find each other by service name (n1, n2, n3) on port 7000. Each node
+# keeps its Raft log in its own named volume, so a killed node restarts from disk.
+# Ports 7001-7003 on the host map to the three nodes.
+
+x-node: &node
+  build: .
+  image: raftkv
+  restart: "no"
+
+services:
+  n1:
+    <<: *node
+    command: ["--id", "1", "--peers", "1=n1:7000,2=n2:7000,3=n3:7000", "--listen", "0.0.0.0:7000", "--data", "/data"]
+    volumes: ["n1-data:/data"]
+    ports: ["7001:7000"]
+
+  n2:
+    <<: *node
+    command: ["--id", "2", "--peers", "1=n1:7000,2=n2:7000,3=n3:7000", "--listen", "0.0.0.0:7000", "--data", "/data"]
+    volumes: ["n2-data:/data"]
+    ports: ["7002:7000"]
+
+  n3:
+    <<: *node
+    command: ["--id", "3", "--peers", "1=n1:7000,2=n2:7000,3=n3:7000", "--listen", "0.0.0.0:7000", "--data", "/data"]
+    volumes: ["n3-data:/data"]
+    ports: ["7003:7000"]
+
+  # Run with: docker compose run --rm cli <get KEY | put KEY VALUE | del KEY | status>
+  cli:
+    image: raftkv
+    profiles: ["tools"]
+    entrypoint: ["raftkv-cli", "--cluster", "n1:7000,n2:7000,n3:7000"]
+
+  # Run with: docker compose run --rm bench   (add flags to override, e.g. --seconds 60)
+  bench:
+    image: raftkv
+    profiles: ["tools"]
+    entrypoint: ["raftkv-bench", "--cluster", "n1:7000,n2:7000,n3:7000"]
+    command: ["--clients", "32", "--seconds", "30"]
+
+volumes:
+  n1-data:
+  n2-data:
+  n3-data:
