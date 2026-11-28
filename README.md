@@ -2,8 +2,9 @@
 
 A linearizable, fault-tolerant key-value store in Rust, built from scratch on the
 [Raft consensus algorithm](https://raft.github.io/raft.pdf). There is no consensus library;
-leader election, log replication, snapshots, durable storage, the network layer, and the
-testing infrastructure are all implemented here, in about 4,700 lines.
+leader election, log replication, snapshots, membership changes, durable storage, the network
+layer, and the testing infrastructure are all implemented here, in about 5,600 lines (not counting
+tests), with no dependencies beyond serde, tokio, rand and crc32fast.
 
 The core Raft implementation is a pure state machine with no I/O. That lets the exact same code
 run in a **deterministic simulator**, where it has been tested against more than 100,000 randomized
@@ -11,10 +12,14 @@ fault scenarios with a **linearizability checker**, and in a real **tokio/TCP cl
 
 ## Highlights
 
-- **Raft from the paper:** leader election, log replication with conflict back-off, the
-  current-term commit rule (Figure 8), snapshots with `InstallSnapshot`, and log compaction.
+- **Raft from the paper and the dissertation:** leader election with **pre-vote** and
+  **check-quorum**, log replication with conflict back-off, the current-term commit rule (Figure 8),
+  log compaction, and snapshots in a checksummed binary format, sent in chunks.
+- **Membership changes**, one server at a time: new nodes catch up as non-voting learners before
+  they count, and a removed leader steps down once its removal commits.
 - **Linearizable reads and writes**, verified by a Wing-Gong/Lowe checker (the approach used by
-  Knossos and Porcupine) over every client operation in every simulated run.
+  Knossos and Porcupine) over every client operation in every simulated run. Reads use
+  **ReadIndex**: no log entry, just a heartbeat round, which makes them about 45 times faster.
 - **Exactly-once semantics:** clients number their requests, and the state machine deduplicates
   retries and network duplicates (Raft dissertation, section 6.3).
 - **Deterministic simulation testing:** a single seed controls message loss, duplication, delay and
@@ -58,11 +63,14 @@ fault scenarios with a **linearizability checker**, and in a real **tokio/TCP cl
   batch, and only then sends messages and answers clients (group commit).
 - **Durability before visibility.** A node never sends a message that depends on state it hasn't
   fsynced, and a leader counts its own copy of an entry towards a majority only once it's durable.
-- **Reads go through the log**, which makes them linearizable without relying on clocks.
+- **Reads use ReadIndex.** The leader confirms with a majority that it still leads, waits until it
+  has applied everything committed when the read arrived, and answers from its map. That's
+  linearizable without relying on clocks, and writes nothing to the log (`--read-path log` keeps
+  the old way).
 
 ## Correctness testing
 
-`cargo test` runs 56 tests, including:
+`cargo test` runs 90 tests, including:
 
 | Test | What it checks |
 |---|---|
@@ -73,15 +81,29 @@ fault scenarios with a **linearizability checker**, and in a real **tokio/TCP cl
 | Failover | 3 real server processes under load; the leader is force-killed. Writes must resume quickly and every acknowledged write must read back. |
 | Snapshots | 10,000 seeds snapshotting every 1-50 entries, plus a real cluster where a node that missed 20,000 writes catches up by snapshot (in under a second). |
 | Hardening | Real processes: a leader that steps down answers waiting clients at once; a cut-off leader times requests out; forged peer connections are refused; oversized requests are refused; nodes compacting every 200 entries survive `kill -9` under load. Simulated: client sessions expire safely. |
+| Phase 8 features | Simulated: ReadIndex reads with and without check-quorum, snapshots in 16-byte to 1 MiB chunks, and random membership changes during faults, all under every check above. Real processes: gets write nothing to the log, a cut-off leader never answers a read, a node catches up through 110+ snapshot chunks, and a cluster grows from 3 to 5 nodes (losing its leader in between) and shrinks back to 3 with no acknowledged write lost. |
 
-**The checks are themselves tested.** The simulator can switch on deliberately planted bugs
-(double voting, skipping the log-matching check, stale local reads, ignoring snapshot data, sending
-messages before the disk is synced, a session lifetime too short to be safe), and the test suite
-asserts that each one is caught.
+**The checks are themselves tested.** The simulator can switch on deliberately planted bugs, and
+the test suite asserts that each one is caught:
+
+- double voting
+- skipping the log-matching check
+- stale local reads
+- ignoring snapshot data
+- sending messages before the disk is synced
+- a session lifetime too short to be safe
+- granting pre-votes while a leader is active
+- answering ReadIndex reads without the majority check
+- taking snapshot chunks in any order
+- overlapping membership changes
+- going by the latest committed config instead of the latest one in the log
 
 Beyond the test suite, 110,000 simulated seeds were run from the command line with no violations:
-11.8 million client operations checked, 786,698 node crashes (471,869 of them mid-step), and 7,725
-client sessions expired.
+
+- 12.3 million client operations checked (4.15 million of them reads answered by ReadIndex)
+- 780,342 node crashes, 465,550 of them mid-step
+- 128,158 membership changes
+- 7,161 client sessions expired
 
 ### Bugs found by testing
 
@@ -98,6 +120,12 @@ Testing found real bugs during development. These are written up in [`docs/`](do
 - **Reused request number:** after a timeout, the cluster client gave its next request the same number.
   If the timed-out request had run, the next one was taken for a retry: it got the old answer and never
   ran. Found in the Phase 7 review and fixed, with a regression test.
+- **Repeating anonymous client ids:** plain requests got ids that started again on every node and after
+  every restart, so a new request could be taken for an old one and never run. Fixed in Phase 8.
+- **Membership liveness:** the first version of membership changes could get stuck with no leader in
+  three different ways (a leader removing itself, then losing leadership; removed nodes disrupting
+  through a lagging member). Each was found by a simulator seed and fixed; see
+  [`docs/phase-8.md`](docs/phase-8.md).
 
 ## Benchmarks
 
@@ -115,13 +143,28 @@ Windows 11), both driven by the same load generator: 1,000 keys, 100-byte values
 
 - **Concurrent writes:** RaftKV achieves about 43% more throughput and about half the p99 latency. Both systems
   batch fsyncs. etcd also maintains a multi-version store on disk, so it does more work per write.
-- **Reads:** etcd is about 2x faster, because it serves linearizable reads with ReadIndex (confirming
-  leadership with a quorum, without writing to the log), while RaftKV sends reads through the log.
+- **Reads:** in this run etcd was about 2x faster, because it served linearizable reads with ReadIndex
+  while RaftKV sent reads through the log. RaftKV now uses ReadIndex too (see below).
 - **Caveats:** etcd was driven through its JSON HTTP gateway rather than native gRPC, so its numbers are
   likely conservative. All processes shared one machine and loopback networking, and Windows fsync
   latency dominates single-client writes for both systems.
 
 Full method and analysis: [`docs/phase-6.md`](docs/phase-6.md).
+
+**ReadIndex (Phase 8).** The same script, RaftKV only, three 10-second runs on one night, before and
+after switching reads to ReadIndex:
+
+| Workload | Before (reads through the log) | After (ReadIndex) |
+|---|---:|---:|
+| Reads, 64 clients | 3,432 / 3,552 / 3,284 ops/s | 158,990 / 160,221 / 160,875 ops/s |
+| Reads p50 / p99 | about 18 / 27 ms | 0.41 / 0.68 ms |
+| Writes, 64 clients | 3,474 / 3,430 / 3,387 ops/s | 3,158 / 3,124 / 3,684 ops/s |
+| 50/50 mix, 64 clients | 3,558 / 3,766 / 3,067 ops/s | 3,449 / 3,660 / 3,315 ops/s |
+
+The 50/50 mix doesn't improve. The heartbeat that confirms a read also carries the writes' new
+entries, and followers answer only after fsyncing them. etcd wasn't run again (it isn't on this
+machine), so the etcd column above is still the Phase 6 run. Comparing it with these numbers would
+mix two different days and etcd's slower HTTP gateway. Details: [`docs/phase-8.md`](docs/phase-8.md).
 
 **Failover under load** (32 clients, leader force-killed at t=8s):
 
@@ -164,12 +207,23 @@ Load-test it:
 cargo run --release --bin raftkv-bench -- --cluster $RAFTKV_CLUSTER --clients 32 --seconds 20
 ```
 
+Grow the cluster: start a fourth node with `--join` (its `--peers` lists the existing cluster and
+itself), then add it. It catches up as a non-voter first. `remove-node` takes a node out.
+
+```sh
+cargo run --release --bin raftkv-server -- --id 4 --join --peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003,4=127.0.0.1:7004
+cargo run --release --bin raftkv-cli -- add-node 4 127.0.0.1:7004
+cargo run --release --bin raftkv-cli -- status        # lists the members
+cargo run --release --bin raftkv-cli -- remove-node 4
+```
+
 Run the deterministic simulator, or replay a single seed step by step:
 
 ```sh
 cargo run --release --bin raftkv-sim -- --seeds 10000
 cargo run --release --bin raftkv-sim -- --seed 7 --verbose
 cargo run --release --bin raftkv-sim -- --seed 1 --bug-stale-reads --verbose   # watch a planted bug get caught
+cargo run --release --bin raftkv-sim -- --seeds 10000 --membership             # add and remove nodes in every seed
 ```
 
 On Windows, `scripts/failover-demo.ps1` runs the failover demo above, and `scripts/benchmark.ps1`
@@ -194,12 +248,17 @@ client on the host.
 | Flag | Meaning | Default |
 |---|---|---|
 | `--id N` | This node's id | required |
-| `--peers 1=HOST:PORT,...` | Every node in the cluster, including this one | required |
+| `--peers 1=HOST:PORT,...` | Every node in the cluster, including this one (once a membership change is in the log, that's used instead) | required |
 | `--listen HOST:PORT` | Address to bind | this node's address in `--peers` |
 | `--data DIR` | Where the Raft log and snapshots are stored | `data/n<id>` |
 | `--snapshot-every N` | Snapshot and compact after N applied entries | 10,000 |
+| `--snapshot-chunk BYTES` | Most snapshot bytes per message when sending a snapshot to a follower (at most 4 MiB) | 1 MiB |
 | `--request-timeout-ms N` | Give up on a request whose entry hasn't committed after N ms (the client retries safely) | 5,000 |
 | `--cluster-token TOKEN` | Shared secret peers must present (or set `RAFTKV_CLUSTER_TOKEN`, which keeps it out of the process list) | none |
+| `--read-path index\|log` | Answer gets with ReadIndex, or through the log | `index` |
+| `--no-pre-vote` | Start elections without asking for pre-votes first | pre-vote on |
+| `--no-check-quorum` | Keep leading even when a majority can't be reached | check-quorum on |
+| `--join` | Start as a node waiting to be added to an existing cluster | off |
 
 Client sessions (which stop retries running twice) expire after an hour unused, by leader timestamps
 written into the log, so every node expires the same ones.
@@ -217,16 +276,18 @@ a client id and sequence number so that retries are applied at most once:
 ```
 
 `Put` and `Delete` return the previous value, and `Get` returns the current value. `Status` reports a
-node's role, term, leader, commit index and snapshot index.
+node's role, term, leader, commit index, snapshot index and the cluster's members. `AddNode` and
+`RemoveNode` change the members, and are answered once the change is committed.
 
 ## Project layout
 
 ```
 src/
-  raft.rs               Raft: elections, replication, commit, snapshots (pure state machine)
+  raft.rs               Raft: elections, replication, commit, snapshots, ReadIndex, membership (pure state machine)
   storage.rs            Disk trait; file-backed and in-memory implementations
   wal.rs                Checksummed write-ahead log with torn-write recovery and atomic rewrite
-  kv.rs                 Key-value state machine with per-client deduplication
+  kv.rs                 Key-value state machine with per-client deduplication; binary snapshot format
+  codec.rs              Varints, length-prefixed strings and base64 (hand-written)
   linearizability.rs    Linearizability checker (Wing-Gong search with memoization)
   sim.rs                Deterministic cluster simulator with fault injection
   client.rs             Single-node and cluster clients
@@ -254,20 +315,22 @@ added, how it was tested, and what went wrong along the way:
 5. [Networked cluster and failover](docs/phase-5.md)
 6. [Snapshots, compaction and benchmarks](docs/phase-6.md)
 7. [Hardening: crash testing, bounded resources, peer checks, Docker](docs/phase-7.md)
+8. [Pre-vote, ReadIndex, binary chunked snapshots and membership changes](docs/phase-8.md)
 
 ## Limitations and future work
 
-- **Reads go through the log.** ReadIndex or leader leases would make linearizable reads about as cheap
-  as etcd's (see benchmarks).
-- **Fixed membership.** Cluster membership changes (joint consensus or single-server changes) are not
-  implemented.
-- **No pre-vote.** A node that rejoins after a partition can force an unnecessary election.
+- **Reads in a mixed workload** wait for followers to fsync, because the heartbeat that confirms them
+  also carries new entries. Separate, empty heartbeats for read rounds would fix that.
+- **Single-server membership changes only** (no joint consensus), and no leadership transfer. Nodes
+  being added are tracked only by the leader, so if the leader changes during an add, the operator
+  retries it.
 - **Single Raft group.** Sharding the keyspace across multiple Raft groups would scale writes.
-- **Snapshots are sent in one message**, and the state machine is serialized as JSON. That suits small
-  datasets; large ones would need chunked transfer and a compact binary format. Compaction writes its
-  file in the background, but serializing the map still pauses the node (about 100 ms at a million keys).
+- **Serializing the map still pauses the node** during compaction (about 93 ms at a million keys); the
+  file itself is written in the background. The binary format is only about 4% smaller than JSON for
+  text values, though it loads twice as fast.
 - **No client authentication or encryption.** The cluster token only keeps stray processes from posing as
-  peers.
+  peers. A node that has no leader, or is waiting to join, also lets in peers it hasn't heard of (a new
+  member may be leading), so then the token is the only check.
 - **Session expiry trusts leader clocks** to agree to within much less than the session lifetime (an hour).
 
 ## License
