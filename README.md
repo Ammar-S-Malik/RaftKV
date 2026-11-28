@@ -24,8 +24,8 @@ node replays that log into its own in-memory key-value map.
 | 2 | Raft leader election, run in a deterministic simulator | Exactly one leader per term, across 10,000 random seeds | Done |
 | 3 | Log replication and commit | Every node applies the same commands in the same order, under message loss | Done |
 | 4 | Linearizability checker plus fault injection: partitions, crashes, restarts | Thousands of seeded runs with no violations, and any failing seed replays exactly | Done |
-| 5 | Real networked cluster with tokio and TCP, a CLI client, Docker Compose 3-node setup | You can kill the leader mid-benchmark and the cluster recovers | Next |
-| 6 | Snapshots and log compaction, then benchmarks against etcd on the same hardware | A throughput and latency table | |
+| 5 | Real networked cluster with tokio and TCP, a CLI client, Docker Compose 3-node setup | You can kill the leader mid-benchmark and the cluster recovers | Done |
+| 6 | Snapshots and log compaction, then benchmarks against etcd on the same hardware | A throughput and latency table | Next |
 | Stretch | Fast reads through leader leases, membership changes, sharding with multiple Raft groups | | |
 
 Each finished phase has a plain-English write-up in [`docs/`](docs/):
@@ -34,27 +34,58 @@ Each finished phase has a plain-English write-up in [`docs/`](docs/):
 - [Phase 2: Leader election, tested in a simulator](docs/phase-2.md)
 - [Phase 3: Log replication and commit](docs/phase-3.md)
 - [Phase 4: Linearizability checker and fault injection](docs/phase-4.md)
+- [Phase 5: A real networked cluster](docs/phase-5.md)
 
 ## Quick start
 
 Requires a recent stable [Rust toolchain](https://rustup.rs/).
 
-Start the server:
+Start a 3-node cluster, one node per terminal:
+
+```sh
+cargo run --release --bin raftkv-server -- --id 1 --peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003
+cargo run --release --bin raftkv-server -- --id 2 --peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003
+cargo run --release --bin raftkv-server -- --id 3 --peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003
+```
+
+Talk to it from another terminal. The client finds the leader on its own:
+
+```sh
+export RAFTKV_CLUSTER=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003   # PowerShell: $env:RAFTKV_CLUSTER = "..."
+cargo run --release --bin raftkv-cli -- put color blue
+cargo run --release --bin raftkv-cli -- get color
+cargo run --release --bin raftkv-cli -- status
+```
+
+Benchmark it, then kill the leader in the middle and watch it recover:
+
+```sh
+cargo run --release --bin raftkv-bench -- --cluster 127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003 --clients 32 --seconds 20
+```
+
+On Windows, `scripts\failover-demo.ps1` does the whole thing for you: it starts a cluster,
+runs the benchmark, force-kills the leader at t=8s, then restarts it.
+
+### With Docker Compose
+
+```sh
+docker compose up -d --build        # 3 nodes, on host ports 7001-7003
+docker compose run --rm cli status
+docker compose run --rm cli put color blue
+docker compose run --rm bench       # 30-second benchmark
+docker compose kill n2              # force-kill a node; `docker compose start n2` brings it back
+```
+
+The Compose files have not been run yet (Docker wasn't available while they were written).
+
+### Single node
+
+The Phase 1 single-node store is still there too:
 
 ```sh
 cargo run --release --bin raftkv-single -- --addr 127.0.0.1:7000 --data data/single
+cargo run --release --bin raftkv-cli -- --addr 127.0.0.1:7000 put color blue
 ```
-
-Talk to it from another terminal:
-
-```sh
-cargo run --release --bin raftkv-cli -- put color blue
-cargo run --release --bin raftkv-cli -- get color
-cargo run --release --bin raftkv-cli -- del color
-```
-
-Kill the server however you like (even `kill -9`), start it again with the same
-`--data` directory, and every write it acknowledged will still be there.
 
 ## Running the tests
 
@@ -78,6 +109,10 @@ This includes:
   clients got is checked by a linearizability checker: the whole history must be
   explainable by a single copy of the data. Deliberately broken versions of the store
   are caught, and failing seeds replay exactly.
+- **Phase 5 failover test:** three real server processes under load from 16 clients.
+  The leader is force-killed mid-load; writes must resume within 2 seconds (they
+  resume in about 0.43s), every acknowledged write must read back correctly, and the
+  killed node must catch up after it restarts.
 
 ## The simulator
 
@@ -92,6 +127,8 @@ cargo run --release --bin raftkv-sim -- --seeds 10000          # run many seeds
 cargo run --release --bin raftkv-sim -- --seed 7 --verbose     # replay one, step by step
 ```
 
+The same `raft.rs` code runs in the simulator and in the real server.
+
 ## Project layout
 
 ```
@@ -99,25 +136,28 @@ src/
   kv.rs                 the state machine: a map of keys to values, with exactly-once requests
   wal.rs                write-ahead log: checksummed, fsynced, recovers from torn writes
   protocol.rs           client protocol: one JSON request/response per line over TCP
-  client.rs             blocking client library
+  client.rs             clients: one server, or a whole cluster (finds the leader, retries safely)
   raft.rs               the Raft node: elections, log replication, commit (pure logic, no I/O)
-  storage.rs            what Raft must keep on disk, plus an in-memory disk for tests
+  storage.rs            Raft's durable state: on disk (via the WAL), or in memory for tests
   linearizability.rs    checks that a history of client operations is linearizable
   sim.rs                deterministic simulator: faulty network, crashes, clients, checks
   bin/
-    raftkv-single.rs    single-node server with group commit
+    raftkv-server.rs    a cluster node: tokio + TCP around raft.rs
     raftkv-cli.rs       command-line client
+    raftkv-bench.rs     load generator with per-second stats and failover stall time
     raftkv-sim.rs       run or replay simulated clusters
+    raftkv-single.rs    the Phase 1 single-node server
 tests/
   phase1_crash_recovery.rs
   phase2_election.rs
   phase3_replication.rs
   phase4_linearizability.rs
+  phase5_failover.rs
+scripts/
+  failover-demo.ps1     kill the leader mid-benchmark and watch it recover
 docs/
-  phase-1.md
-  phase-2.md
-  phase-3.md
-  phase-4.md
+  phase-1.md ... phase-5.md
+Dockerfile, docker-compose.yml
 ```
 
 ## Client protocol
@@ -133,3 +173,12 @@ Newline-delimited JSON over TCP. Each request line gets exactly one response lin
 
 `Put` and `Delete` return the previous value; `Get` returns the current value
 (`null` if the key doesn't exist).
+
+Cluster clients wrap requests with a client id and request number, so a request
+retried after a leader change runs at most once. A node that isn't the leader
+says where the leader is:
+
+```text
+-> {"client":8812,"seq":0,"req":{"Put":{"key":"color","value":"blue"}}}
+<- {"NotLeader":{"leader":"127.0.0.1:7002"}}
+```
