@@ -1,0 +1,319 @@
+//! A Raft cluster node, talking to its peers and clients over TCP.
+//!
+//!     raftkv-server --id 1 --peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 --data data/n1
+//!
+//! Every node listens on one port for both peers and clients (by default its own
+//! address from `--peers`; override with `--listen`). A connection that starts
+//! with `{"peer":N}` is node N; anything else is a client.
+//!
+//! Inside, one task (the "driver") owns the `RaftNode` from `raft.rs`, the same
+//! code that was tested in the simulator. Everything else just moves bytes:
+//!
+//! ```text
+//!   clients ──┐                          ┌──> peer 2 (one sender task each,
+//!   peer 2 ───┼──> channel ──> driver ───┤       reconnects when the link drops)
+//!   peer 3 ───┘     (+ a 10 ms tick)     └──> peer 3
+//! ```
+//!
+//! The driver handles a batch of events, fsyncs once for the whole batch, then
+//! sends messages and answers clients. One fsync is shared by every request in
+//! the batch (group commit, as in Phase 1).
+
+use raftkv::protocol::{Call, Request, Response, Status};
+use raftkv::raft::{Config, Envelope, Index, NodeId, RaftNode, Role, Term};
+use raftkv::storage::FileDisk;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+
+/// One tick of the Raft clock. Elections after 150-300 ms of silence,
+/// heartbeats every 50 ms (see `Config::new`).
+const TICK: Duration = Duration::from_millis(10);
+
+/// The first line a peer sends on a new connection.
+#[derive(Serialize, Deserialize)]
+struct Hello {
+    peer: NodeId,
+}
+
+struct Args {
+    id: NodeId,
+    peers: BTreeMap<NodeId, String>,
+    listen: Option<String>,
+    data: PathBuf,
+}
+
+fn usage(err: &str) -> ! {
+    if !err.is_empty() {
+        eprintln!("error: {err}");
+    }
+    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR]");
+    std::process::exit(2);
+}
+
+fn parse_args() -> Args {
+    let (mut id, mut peers, mut listen, mut data) = (None, BTreeMap::new(), None, None);
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let mut value = || it.next().unwrap_or_else(|| usage(&format!("{flag} needs a value")));
+        match flag.as_str() {
+            "--id" => id = Some(value().parse().unwrap_or_else(|_| usage("--id must be a number"))),
+            "--peers" => {
+                for part in value().split(',') {
+                    let (n, addr) = part.split_once('=').unwrap_or_else(|| usage("--peers wants ID=HOST:PORT,..."));
+                    let n: NodeId = n.trim().parse().unwrap_or_else(|_| usage("peer ids must be numbers"));
+                    peers.insert(n, addr.trim().to_string());
+                }
+            }
+            "--listen" => listen = Some(value()),
+            "--data" => data = Some(PathBuf::from(value())),
+            "-h" | "--help" => usage(""),
+            other => usage(&format!("unknown argument {other}")),
+        }
+    }
+    let id = id.unwrap_or_else(|| usage("--id is required"));
+    if !peers.contains_key(&id) {
+        usage("--peers must include this node's own id and address");
+    }
+    let data = data.unwrap_or_else(|| PathBuf::from(format!("data/n{id}")));
+    Args { id, peers, listen, data }
+}
+
+/// Everything the driver reacts to.
+enum Event {
+    Raft(Envelope),
+    Client { call: Call, reply: oneshot::Sender<Response> },
+}
+
+fn log(id: NodeId, msg: impl std::fmt::Display) {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    eprintln!("[{}.{:03}] node {id}: {msg}", t.as_secs() % 100_000, t.subsec_millis());
+}
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let args = parse_args();
+    let id = args.id;
+    let disk = FileDisk::open(&args.data)?;
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 ^ id;
+    let cfg = Config::new(id, args.peers.keys().copied().collect(), seed);
+    let node = RaftNode::new(cfg, Box::new(disk));
+    log(id, format!("started: term {}, {} log entries on disk", node.term(), node.last_index()));
+
+    let (events_tx, events_rx) = mpsc::unbounded_channel::<Event>();
+
+    // One sender task per peer.
+    let mut outboxes = BTreeMap::new();
+    for (&peer, addr) in &args.peers {
+        if peer != id {
+            let (tx, rx) = mpsc::channel::<Envelope>(10_000);
+            outboxes.insert(peer, tx);
+            tokio::spawn(peer_sender(id, addr.clone(), rx));
+        }
+    }
+
+    let listen = args.listen.clone().unwrap_or_else(|| args.peers[&id].clone());
+    let listener = TcpListener::bind(&listen).await?;
+    log(id, format!("listening on {listen}"));
+    tokio::spawn(accept_loop(listener, events_tx));
+
+    driver(node, events_rx, outboxes, args.peers).await;
+    Ok(())
+}
+
+/// The one task that owns the Raft node.
+async fn driver(
+    mut node: RaftNode,
+    mut events: mpsc::UnboundedReceiver<Event>,
+    outboxes: BTreeMap<NodeId, mpsc::Sender<Envelope>>,
+    addrs: BTreeMap<NodeId, String>,
+) {
+    let id = node.id();
+    let mut ticker = tokio::time::interval(TICK);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Client requests waiting for their log entry to be applied.
+    let mut waiting: BTreeMap<Index, (Term, oneshot::Sender<Response>)> = BTreeMap::new();
+    let mut last_role = (node.role(), node.term());
+
+    loop {
+        // 1. Wait for something to happen, then grab everything else that's queued.
+        let mut batch = Vec::new();
+        tokio::select! {
+            _ = ticker.tick() => node.tick(),
+            ev = events.recv() => match ev {
+                Some(ev) => batch.push(ev),
+                None => return,
+            },
+        }
+        while batch.len() < 4096 {
+            match events.try_recv() {
+                Ok(ev) => batch.push(ev),
+                Err(_) => break,
+            }
+        }
+
+        // 2. Feed the batch to the Raft node.
+        for ev in batch {
+            match ev {
+                Event::Raft(env) => node.step(env),
+                Event::Client { call, reply } => match call.req.into_command() {
+                    None => {
+                        let _ = reply.send(Response::Status(status(&node)));
+                    }
+                    Some(cmd) => match node.propose(call.client, call.seq, cmd) {
+                        Some((index, term)) => {
+                            waiting.insert(index, (term, reply));
+                        }
+                        None => {
+                            let leader = node.leader().filter(|&l| l != id).and_then(|l| addrs.get(&l).cloned());
+                            let _ = reply.send(Response::NotLeader { leader });
+                        }
+                    },
+                },
+            }
+        }
+
+        // 3. fsync once for the whole batch, then let messages out.
+        let messages = tokio::task::block_in_place(|| node.take_messages());
+        for env in messages {
+            if let Some(tx) = outboxes.get(&env.to) {
+                let _ = tx.try_send(env); // A full queue drops the message; Raft re-sends.
+            }
+        }
+
+        // 4. Answer clients whose commands have now been applied.
+        for applied in node.take_applied() {
+            if let Some((term, reply)) = waiting.remove(&applied.index) {
+                let resp = if term == applied.term {
+                    Response::Value(applied.result)
+                } else {
+                    // Another leader's entry won this slot; ours was dropped.
+                    Response::Error("leadership changed before the request committed; retry".into())
+                };
+                let _ = reply.send(resp);
+            }
+        }
+
+        if (node.role(), node.term()) != last_role {
+            last_role = (node.role(), node.term());
+            match node.role() {
+                Role::Leader => log(id, format!("became LEADER of term {}", node.term())),
+                Role::Candidate => log(id, format!("started an election for term {}", node.term())),
+                Role::Follower => log(id, format!("follower in term {}", node.term())),
+            }
+        }
+    }
+}
+
+fn status(node: &RaftNode) -> Status {
+    Status {
+        id: node.id(),
+        role: format!("{:?}", node.role()),
+        term: node.term(),
+        leader: node.leader(),
+        commit_index: node.commit_index(),
+        last_applied: node.last_applied(),
+        last_log_index: node.last_index(),
+    }
+}
+
+/// Keep a connection open to one peer and stream it messages. If the link is
+/// down, messages are dropped (Raft re-sends what matters) and we reconnect.
+async fn peer_sender(me: NodeId, addr: String, mut rx: mpsc::Receiver<Envelope>) {
+    loop {
+        // Cap the connect time: a dead peer can otherwise hold this up for
+        // seconds, and a restarted peer would miss heartbeats meanwhile.
+        let attempt = tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(&addr)).await;
+        match attempt.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
+            Ok(sock) => {
+                let _ = sock.set_nodelay(true);
+                let mut w = BufWriter::new(sock);
+                let hello = serde_json::to_string(&Hello { peer: me }).unwrap() + "\n";
+                if w.write_all(hello.as_bytes()).await.is_err() {
+                    continue;
+                }
+                loop {
+                    let Some(env) = rx.recv().await else { return };
+                    let mut buf = serde_json::to_string(&env).unwrap() + "\n";
+                    while let Ok(env) = rx.try_recv() {
+                        buf.push_str(&serde_json::to_string(&env).unwrap());
+                        buf.push('\n');
+                    }
+                    if w.write_all(buf.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                        break; // Link dropped: reconnect.
+                    }
+                }
+            }
+            Err(_) => {
+                while rx.try_recv().is_ok() {} // Can't deliver these; drop them.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+async fn accept_loop(listener: TcpListener, events: mpsc::UnboundedSender<Event>) {
+    let mut next_conn: u64 = 0;
+    loop {
+        let Ok((sock, _)) = listener.accept().await else { continue };
+        let _ = sock.set_nodelay(true);
+        next_conn += 1;
+        tokio::spawn(handle_connection(sock, events.clone(), next_conn));
+    }
+}
+
+async fn handle_connection(sock: TcpStream, events: mpsc::UnboundedSender<Event>, conn: u64) {
+    let (r, mut w) = sock.into_split();
+    let mut lines = BufReader::new(r).lines();
+    let Ok(Some(first)) = lines.next_line().await else { return };
+
+    // A peer introduces itself; after that it only sends Raft messages.
+    if let Ok(Hello { .. }) = serde_json::from_str::<Hello>(&first) {
+        while let Ok(Some(line)) = lines.next_line().await {
+            match serde_json::from_str::<Envelope>(&line) {
+                Ok(env) => {
+                    if events.send(Event::Raft(env)).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+        return;
+    }
+
+    // A client. Plain requests (no number) get one made up per connection, so
+    // they still run at most once each, but can't be safely retried elsewhere.
+    let anon_client = (1u64 << 62) | conn;
+    let mut anon_seq = 0u64;
+    let mut line = Some(first);
+    while let Some(text) = line {
+        let call = match serde_json::from_str::<Call>(&text) {
+            Ok(call) => Some(call),
+            Err(_) => serde_json::from_str::<Request>(&text).ok().map(|req| {
+                anon_seq += 1;
+                Call { client: anon_client, seq: anon_seq, req }
+            }),
+        };
+        let resp = match call {
+            None => Response::Error("bad request".into()),
+            Some(call) => {
+                let (tx, rx) = oneshot::channel();
+                if events.send(Event::Client { call, reply: tx }).is_err() {
+                    return;
+                }
+                rx.await.unwrap_or_else(|_| Response::Error("node shutting down".into()))
+            }
+        };
+        let out = serde_json::to_string(&resp).unwrap() + "\n";
+        if w.write_all(out.as_bytes()).await.is_err() {
+            return;
+        }
+        line = lines.next_line().await.ok().flatten();
+    }
+}
+

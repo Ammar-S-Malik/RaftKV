@@ -23,13 +23,18 @@ impl Client {
 
     /// Connect, giving up after `timeout`. Reads also time out after `timeout`.
     pub fn connect_timeout(addr: &str, timeout: Duration) -> io::Result<Client> {
+        Self::connect_with(addr, timeout, timeout)
+    }
+
+    /// Connect with separate limits for connecting and for waiting on a reply.
+    pub fn connect_with(addr: &str, connect: Duration, read: Duration) -> io::Result<Client> {
         let sock = addr
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("can't resolve {addr}")))?;
-        let stream = TcpStream::connect_timeout(&sock, timeout)?;
+        let stream = TcpStream::connect_timeout(&sock, connect)?;
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(timeout))?;
+        stream.set_read_timeout(Some(read))?;
         let writer = stream.try_clone()?;
         Ok(Client { reader: BufReader::new(stream), writer })
     }
@@ -68,6 +73,9 @@ impl Client {
         self.call(&Request::Delete { key: key.into() })
     }
 }
+
+/// How long a cluster client waits for a TCP connection before trying another node.
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// A client for a Raft cluster.
 pub struct ClusterClient {
@@ -146,7 +154,7 @@ impl ClusterClient {
 
     /// Ask one specific node for its status.
     pub fn status(addr: &str) -> io::Result<Status> {
-        let mut c = Client::connect_timeout(addr, Duration::from_secs(2))?;
+        let mut c = Client::connect_with(addr, CONNECT_TIMEOUT, Duration::from_secs(2))?;
         match c.call(&Request::Status)? {
             Response::Status(s) => Ok(s),
             other => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected reply {other:?}"))),
@@ -160,7 +168,8 @@ impl ClusterClient {
 
     fn try_once(&mut self, call: &Call) -> io::Result<Response> {
         if self.conn.is_none() {
-            self.conn = Some(Client::connect_timeout(&self.target, Duration::from_secs(2))?);
+            // Connecting to a live node is quick; a dead one should be skipped fast.
+            self.conn = Some(Client::connect_with(&self.target, CONNECT_TIMEOUT, Duration::from_secs(2))?);
         }
         let result = self.conn.as_mut().unwrap().call_numbered(call);
         if result.is_err() {
