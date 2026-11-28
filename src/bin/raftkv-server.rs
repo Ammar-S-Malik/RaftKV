@@ -6,6 +6,13 @@
 //! address from `--peers`; override with `--listen`). A connection that starts
 //! with `{"peer":N}` is node N; anything else is a client.
 //!
+//! A peer connection is only accepted from a member of the cluster, and every
+//! message on it must come from that member and be addressed to this node. With
+//! `--cluster-token` (or the `RAFTKV_CLUSTER_TOKEN` environment variable, which
+//! keeps it out of the process list), a peer must also present the same token.
+//! That stops a stray or mistaken process from joining in, not a determined
+//! attacker: the token and everything else travel unencrypted.
+//!
 //! Inside, one task (the "driver") owns the `RaftNode` from `raft.rs`, the same
 //! code that was tested in the simulator. Everything else just moves bytes:
 //!
@@ -25,6 +32,7 @@ use raftkv::storage::FileDisk;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
@@ -38,6 +46,35 @@ const TICK: Duration = Duration::from_millis(10);
 #[derive(Serialize, Deserialize)]
 struct Hello {
     peer: NodeId,
+    /// The shared cluster token, if the cluster uses one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+}
+
+/// What this node needs to know to decide whether to trust a peer connection.
+struct PeerCheck {
+    id: NodeId,
+    members: Vec<NodeId>,
+    token: Option<String>,
+}
+
+impl PeerCheck {
+    /// Why a peer's hello is refused, if it is.
+    fn refuse(&self, hello: &Hello) -> Option<String> {
+        if hello.peer == self.id || !self.members.contains(&hello.peer) {
+            return Some(format!("node {} is not another member of this cluster", hello.peer));
+        }
+        match (&self.token, &hello.token) {
+            (None, _) => None,
+            (Some(want), Some(got)) if same_secret(want.as_bytes(), got.as_bytes()) => None,
+            _ => Some(format!("node {} did not present the cluster token", hello.peer)),
+        }
+    }
+}
+
+/// Compare two secrets in time that doesn't depend on where they first differ.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 struct Args {
@@ -47,13 +84,14 @@ struct Args {
     data: PathBuf,
     snapshot_every: u64,
     request_timeout: Duration,
+    cluster_token: Option<String>,
 }
 
 fn usage(err: &str) -> ! {
     if !err.is_empty() {
         eprintln!("error: {err}");
     }
-    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR] [--snapshot-every N] [--request-timeout-ms N]");
+    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR] [--snapshot-every N] [--request-timeout-ms N] [--cluster-token TOKEN]");
     std::process::exit(2);
 }
 
@@ -61,6 +99,7 @@ fn parse_args() -> Args {
     let (mut id, mut peers, mut listen, mut data) = (None, BTreeMap::new(), None, None);
     let mut snapshot_every = 10_000u64;
     let mut request_timeout = Duration::from_secs(5);
+    let mut cluster_token = std::env::var("RAFTKV_CLUSTER_TOKEN").ok().filter(|t| !t.is_empty());
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().unwrap_or_else(|| usage(&format!("{flag} needs a value")));
@@ -82,6 +121,7 @@ fn parse_args() -> Args {
                 let ms = value().parse().unwrap_or_else(|_| usage("--request-timeout-ms must be a number"));
                 request_timeout = Duration::from_millis(ms);
             }
+            "--cluster-token" => cluster_token = Some(value()),
             "-h" | "--help" => usage(""),
             other => usage(&format!("unknown argument {other}")),
         }
@@ -91,7 +131,7 @@ fn parse_args() -> Args {
         usage("--peers must include this node's own id and address");
     }
     let data = data.unwrap_or_else(|| PathBuf::from(format!("data/n{id}")));
-    Args { id, peers, listen, data, snapshot_every, request_timeout }
+    Args { id, peers, listen, data, snapshot_every, request_timeout, cluster_token }
 }
 
 /// Everything the driver reacts to.
@@ -132,14 +172,19 @@ async fn main() -> std::io::Result<()> {
         if peer != id {
             let (tx, rx) = mpsc::channel::<Envelope>(10_000);
             outboxes.insert(peer, tx);
-            tokio::spawn(peer_sender(id, addr.clone(), rx));
+            tokio::spawn(peer_sender(id, args.cluster_token.clone(), addr.clone(), rx));
         }
     }
 
     let listen = args.listen.clone().unwrap_or_else(|| args.peers[&id].clone());
     let listener = TcpListener::bind(&listen).await?;
     log(id, format!("listening on {listen}"));
-    tokio::spawn(accept_loop(listener, events_tx));
+    let check = Arc::new(PeerCheck {
+        id,
+        members: args.peers.keys().copied().collect(),
+        token: args.cluster_token.clone(),
+    });
+    tokio::spawn(accept_loop(listener, events_tx, check));
 
     driver(node, events_rx, outboxes, args.peers, args.request_timeout).await;
     Ok(())
@@ -281,7 +326,7 @@ fn status(node: &RaftNode) -> Status {
 
 /// Keep a connection open to one peer and stream it messages. If the link is
 /// down, messages are dropped (Raft re-sends what matters) and we reconnect.
-async fn peer_sender(me: NodeId, addr: String, mut rx: mpsc::Receiver<Envelope>) {
+async fn peer_sender(me: NodeId, token: Option<String>, addr: String, mut rx: mpsc::Receiver<Envelope>) {
     loop {
         // Cap the connect time: a dead peer can otherwise hold this up for
         // seconds, and a restarted peer would miss heartbeats meanwhile.
@@ -290,7 +335,7 @@ async fn peer_sender(me: NodeId, addr: String, mut rx: mpsc::Receiver<Envelope>)
             Ok(sock) => {
                 let _ = sock.set_nodelay(true);
                 let mut w = BufWriter::new(sock);
-                let hello = serde_json::to_string(&Hello { peer: me }).unwrap() + "\n";
+                let hello = serde_json::to_string(&Hello { peer: me, token: token.clone() }).unwrap() + "\n";
                 if w.write_all(hello.as_bytes()).await.is_err() {
                     continue;
                 }
@@ -314,31 +359,42 @@ async fn peer_sender(me: NodeId, addr: String, mut rx: mpsc::Receiver<Envelope>)
     }
 }
 
-async fn accept_loop(listener: TcpListener, events: mpsc::UnboundedSender<Event>) {
+async fn accept_loop(listener: TcpListener, events: mpsc::UnboundedSender<Event>, check: Arc<PeerCheck>) {
     let mut next_conn: u64 = 0;
     loop {
         let Ok((sock, _)) = listener.accept().await else { continue };
         let _ = sock.set_nodelay(true);
         next_conn += 1;
-        tokio::spawn(handle_connection(sock, events.clone(), next_conn));
+        tokio::spawn(handle_connection(sock, events.clone(), next_conn, check.clone()));
     }
 }
 
-async fn handle_connection(sock: TcpStream, events: mpsc::UnboundedSender<Event>, conn: u64) {
+async fn handle_connection(sock: TcpStream, events: mpsc::UnboundedSender<Event>, conn: u64, check: Arc<PeerCheck>) {
     let (r, mut w) = sock.into_split();
     let mut lines = BufReader::new(r).lines();
     let Ok(Some(first)) = lines.next_line().await else { return };
 
-    // A peer introduces itself; after that it only sends Raft messages.
-    if let Ok(Hello { .. }) = serde_json::from_str::<Hello>(&first) {
+    // A peer introduces itself; after that it only sends Raft messages, all
+    // from itself and all to us. Anything else ends the connection.
+    if let Ok(hello) = serde_json::from_str::<Hello>(&first) {
+        if let Some(why) = check.refuse(&hello) {
+            log(check.id, format!("refused a peer connection: {why}"));
+            return;
+        }
         while let Ok(Some(line)) = lines.next_line().await {
-            match serde_json::from_str::<Envelope>(&line) {
-                Ok(env) => {
-                    if events.send(Event::Raft(env)).is_err() {
-                        return;
-                    }
-                }
-                Err(_) => return,
+            let Ok(env) = serde_json::from_str::<Envelope>(&line) else { return };
+            if env.from != hello.peer || env.to != check.id {
+                log(
+                    check.id,
+                    format!(
+                        "dropped the connection from node {}: it sent a message from {} to {}",
+                        hello.peer, env.from, env.to
+                    ),
+                );
+                return;
+            }
+            if events.send(Event::Raft(env)).is_err() {
+                return;
             }
         }
         return;

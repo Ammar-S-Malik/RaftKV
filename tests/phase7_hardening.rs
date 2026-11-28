@@ -7,9 +7,13 @@
 //! - Compaction now writes its new file in the background. Nodes that compact
 //!   every few hundred entries and get force-killed mid-run must still lose no
 //!   acknowledged write.
+//! - Peer connections are checked: only cluster members, only messages from
+//!   the member that connected, and (with `--cluster-token`) only with the token.
 
 use raftkv::client::{Client, ClusterClient};
 use raftkv::protocol::{Call, Request, Response};
+use raftkv::raft::{Envelope, Message};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::collections::HashMap;
@@ -226,4 +230,51 @@ fn background_compaction_survives_kill_9_under_load() {
     for (key, value) in acked.iter() {
         assert_eq!(c.get(key).unwrap(), Response::Value(Some(value.clone())), "key {key}");
     }
+}
+
+/// Connect to `addr` as if we were a peer: send `hello`, then a vote request
+/// in a very high term. Returns whether the node hung up on us.
+fn pose_as_peer(addr: &str, hello: &str, from: u64, to: u64) -> bool {
+    let mut sock = std::net::TcpStream::connect(addr).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let env = Envelope { from, to, term: 1000, msg: Message::RequestVote { last_log_index: 0, last_log_term: 0 } };
+    let msg = format!("{hello}\n{}\n", serde_json::to_string(&env).unwrap());
+    if sock.write_all(msg.as_bytes()).is_err() {
+        return true;
+    }
+    // A peer connection never gets a reply, so reading only ends when the
+    // node hangs up (or, if it kept the connection, when the timeout passes).
+    let mut buf = [0u8; 16];
+    match sock.read(&mut buf) {
+        Ok(0) => true,
+        Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+        Ok(_) => false,
+    }
+}
+
+#[test]
+fn peer_connections_are_checked() {
+    let extra = ["--cluster-token", "s3cret"];
+    let cluster = Cluster::start("peer-check", &extra);
+    // The real members share the token, so they still elect a leader.
+    let leader = cluster.leader();
+    let addr = &cluster.addrs[(leader - 1) as usize];
+    let other = leader % 3 + 1;
+    let third = other % 3 + 1;
+    let term = || ClusterClient::status(addr).unwrap().term;
+    let before = term();
+
+    let cases = [
+        ("wrong token", format!(r#"{{"peer":{other},"token":"guess"}}"#), other),
+        ("no token", format!(r#"{{"peer":{other}}}"#), other),
+        ("not a member", r#"{"peer":9,"token":"s3cret"}"#.to_string(), 9),
+        ("claims to be this node", format!(r#"{{"peer":{leader},"token":"s3cret"}}"#), leader),
+        ("sends as another node", format!(r#"{{"peer":{other},"token":"s3cret"}}"#), third),
+    ];
+    for (what, hello, from) in cases {
+        assert!(pose_as_peer(addr, &hello, from, leader), "{what}: the connection stayed open");
+        let now = term();
+        assert!(now < 1000, "{what}: the forged vote request got through (term {now})");
+    }
+    eprintln!("leader stayed in term {} (was {before}) through every forged connection", term());
 }
