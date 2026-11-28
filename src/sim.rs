@@ -67,6 +67,8 @@ pub struct SimConfig {
     pub keys: usize,
     /// A client gives up waiting for an answer after this many ticks.
     pub client_timeout: u64,
+    /// Nodes snapshot and compact their logs every this many applied entries.
+    pub snapshot_every: u64,
     /// Print what happens, tick by tick.
     pub verbose: bool,
     /// Deliberate bugs to switch on (for testing the checks).
@@ -93,6 +95,8 @@ impl SimConfig {
             clients: rng.gen_range(1..=6),
             keys: rng.gen_range(1..=4),
             client_timeout: 100,
+            // Small thresholds, so snapshots (and sending them) happen constantly.
+            snapshot_every: [u64::MAX, 5, 20, 100][rng.gen_range(0..4)],
             verbose: false,
             bugs: Bugs::default(),
         }
@@ -124,6 +128,8 @@ pub struct SimReport {
     pub retries: u64,
     /// Node crashes.
     pub crashes: u64,
+    /// Snapshots a leader sent to a follower that was too far behind for entries.
+    pub snapshots_installed: u64,
     /// `Some(true)` linearizable, `Some(false)` not, `None` checker out of budget.
     pub linearizable: Option<bool>,
     pub messages_delivered: u64,
@@ -185,6 +191,7 @@ pub struct Sim {
     /// When each crashed node comes back.
     restart_at: Vec<u64>,
     crashes: u64,
+    snapshots_installed: u64,
     /// Messages in flight, keyed by (delivery time, sequence number).
     in_flight: BTreeMap<(u64, u64), NetMsg>,
     next_seq: u64,
@@ -224,6 +231,7 @@ impl Sim {
             .map(|&id| {
                 let mut c = Config::new(id, ids.clone(), rng.gen());
                 c.bugs = cfg.bugs.clone();
+                c.snapshot_every = cfg.snapshot_every;
                 c
             })
             .collect();
@@ -253,6 +261,7 @@ impl Sim {
             configs,
             disks,
             crashes: 0,
+            snapshots_installed: 0,
             cfg,
             rng,
             now: 0,
@@ -297,6 +306,7 @@ impl Sim {
             ops_unknown: self.history.len() as u64 - answered,
             retries: self.retries,
             crashes: self.crashes,
+            snapshots_installed: self.snapshots_installed,
             linearizable,
             messages_delivered: self.delivered,
             trace_hash: self.trace_hash,
@@ -411,7 +421,8 @@ impl Sim {
         self.nodes[i] = RaftNode::new(self.configs[i].clone(), Box::new(self.disks[i].clone()));
         self.up[i] = true;
         self.restart_at[i] = u64::MAX;
-        self.node_applied[i] = 0;
+        // It restarts from its snapshot (if any): applying resumes right after it.
+        self.node_applied[i] = self.nodes[i].last_applied();
         self.last_role[i] = (self.nodes[i].role(), self.nodes[i].term());
         let (id, term) = (self.nodes[i].id(), self.nodes[i].term());
         self.log(|| format!("node {id} restarted from disk (term {term})"));
@@ -560,6 +571,18 @@ impl Sim {
     fn collect(&mut self, i: usize) {
         for env in self.nodes[i].take_messages() {
             self.send(NetMsg::Raft(env));
+        }
+        if let Some(index) = self.nodes[i].take_snapshot_installed() {
+            // The node jumped to the leader's snapshot. A snapshot only holds
+            // committed entries, so someone must already have applied up to it.
+            let id = self.nodes[i].id();
+            self.snapshots_installed += 1;
+            self.log(|| format!("node {id} installed a snapshot up to index {index}"));
+            if index > 0 && !self.applied_log.contains_key(&index) {
+                self.violate(format!("node {id} installed a snapshot at {index}, which no node has applied"));
+            }
+            self.node_applied[i] = index;
+            self.pending[i].retain(|&idx, _| idx > index); // Those clients will retry.
         }
         for a in self.nodes[i].take_applied() {
             let id = self.nodes[i].id();
@@ -712,6 +735,7 @@ impl Sim {
                     Message::RequestVoteResponse { granted } => 2 + *granted as u64,
                     Message::AppendEntries { entries, .. } => 4 + 16 * entries.len() as u64,
                     Message::AppendEntriesResponse { match_index, .. } => 5 + 16 * match_index,
+                    Message::InstallSnapshot { snapshot } => 9 + 16 * snapshot.last_index,
                 };
                 [env.from, env.to, env.term, kind]
             }

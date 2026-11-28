@@ -7,6 +7,7 @@
 //!     raftkv-sim --bug-vote-twice     turn on a deliberate bug to watch it get caught
 //!     raftkv-sim --bug-skip-log-check another deliberate bug: followers accept mismatched logs
 //!     raftkv-sim --bug-stale-reads    another: any node answers reads from its own copy
+//!     raftkv-sim --bug-ignore-snapshot another: a follower ignores the data in a snapshot
 
 use raftkv::raft::Bugs;
 use raftkv::sim::{run_seeds, Sim, SimConfig};
@@ -14,7 +15,7 @@ use raftkv::sim::{run_seeds, Sim, SimConfig};
 fn usage() -> ! {
     eprintln!(
         "usage: raftkv-sim [--seeds N] [--start S] [--seed S [--verbose]] \
-         [--bug-vote-twice] [--bug-skip-log-check] [--bug-stale-reads]"
+         [--bug-vote-twice] [--bug-skip-log-check] [--bug-stale-reads] [--bug-ignore-snapshot]"
     );
     std::process::exit(2);
 }
@@ -33,6 +34,7 @@ fn main() {
             "--bug-vote-twice" => bugs.vote_twice = true,
             "--bug-skip-log-check" => bugs.skip_log_check = true,
             "--bug-stale-reads" => bugs.stale_reads = true,
+            "--bug-ignore-snapshot" => bugs.ignore_snapshot_data = true,
             _ => usage(),
         }
     }
@@ -66,8 +68,9 @@ fn main() {
             r.trace_hash
         );
         println!(
-            "{} crashes; {} client operations answered, {} never answered, {} retries; linearizable: {}",
+            "{} crashes, {} snapshots installed; {} client operations answered, {} never answered, {} retries; linearizable: {}",
             r.crashes,
+            r.snapshots_installed,
             r.ops_ok,
             r.ops_unknown,
             r.retries,
@@ -98,6 +101,7 @@ fn main() {
     let unknown: u64 = reports.iter().map(|r| r.ops_unknown).sum();
     let crashes: u64 = reports.iter().map(|r| r.crashes).sum();
     let unchecked = reports.iter().filter(|r| r.linearizable.is_none()).count();
+    let snapshots: u64 = reports.iter().map(|r| r.snapshots_installed).sum();
     println!(
         "{seeds} seeds in {:.1}s: {} passed, {} failed",
         t.elapsed().as_secs_f64(),
@@ -105,7 +109,8 @@ fn main() {
         failed.len()
     );
     println!(
-        "  {terms} elected terms, {committed} entries committed, {applies} applies checked, {crashes} crashes"
+        "  {terms} elected terms, {committed} entries committed, {applies} applies checked, {crashes} crashes, \
+         {snapshots} snapshots installed"
     );
     println!(
         "  {ops} client operations checked for linearizability ({unknown} never answered), \

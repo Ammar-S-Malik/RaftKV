@@ -38,6 +38,16 @@ pub struct Entry {
     pub payload: Payload,
 }
 
+/// A copy of the whole key-value map as of one log index. It stands in for every
+/// log entry up to and including that index, so those entries can be thrown away.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub last_index: Index,
+    pub last_term: Term,
+    /// The `KvStore` (data and client sessions), as JSON.
+    pub data: String,
+}
+
 /// The messages nodes send each other.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -55,6 +65,9 @@ pub enum Message {
     /// On success, `match_index` is the last index the follower now shares
     /// with the leader. On failure, it's a hint about where to retry from.
     AppendEntriesResponse { success: bool, match_index: Index },
+    /// "You're so far behind that the entries you need are gone. Here's the
+    /// whole map instead." Answered with an `AppendEntriesResponse`.
+    InstallSnapshot { snapshot: Snapshot },
 }
 
 /// A message plus who sent it, who it's for, and the sender's term.
@@ -95,6 +108,9 @@ pub struct Bugs {
     /// Answer reads straight from whichever node gets them, without going
     /// through the log. (Used by the server layer, not by `RaftNode` itself.)
     pub stale_reads: bool,
+    /// When a snapshot arrives from the leader, keep the old map instead of
+    /// loading the snapshot's.
+    pub ignore_snapshot_data: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +125,9 @@ pub struct Config {
     pub heartbeat_interval: u64,
     /// Seed for this node's random election timeouts.
     pub seed: u64,
+    /// Take a snapshot (and drop the log entries it covers) once this many
+    /// entries have been applied since the last one. `u64::MAX`: never.
+    pub snapshot_every: u64,
     pub bugs: Bugs,
 }
 
@@ -122,6 +141,7 @@ impl Config {
             election_timeout: (15, 30),
             heartbeat_interval: 5,
             seed,
+            snapshot_every: 10_000,
             bugs: Bugs::default(),
         }
     }
@@ -133,8 +153,12 @@ pub struct RaftNode {
     peers: Vec<NodeId>,
     disk: Box<dyn Disk + Send>,
     hs: HardState,
-    /// The log. `log[i]` holds the entry with index `i + 1`.
+    /// The latest snapshot: everything up to `snapshot.last_index`.
+    snapshot: Snapshot,
+    /// The log after the snapshot. `log[i]` holds index `snapshot.last_index + i + 1`.
     log: Vec<Entry>,
+    /// Set when a snapshot from the leader replaces our state (for the simulator).
+    installed: Option<Index>,
     role: Role,
     leader: Option<NodeId>,
     /// Highest index known to be stored on a majority. Never goes backwards.
@@ -167,24 +191,33 @@ pub struct RaftNode {
 
 impl RaftNode {
     /// Start a node (or restart it after a crash) from whatever is on its disk.
-    /// The key-value map is rebuilt by re-applying entries as they're
-    /// (re)learned to be committed.
+    /// The key-value map starts from the snapshot (if any) and the rest is
+    /// rebuilt by re-applying entries as they're (re)learned to be committed.
     pub fn new(cfg: Config, mut disk: Box<dyn Disk + Send>) -> Self {
-        let (hs, log) = disk.load();
+        let (hs, snapshot, log) = disk.load();
+        let snapshot = snapshot.unwrap_or_default();
+        let kv = if snapshot.data.is_empty() {
+            KvStore::new()
+        } else {
+            serde_json::from_str(&snapshot.data).expect("snapshot on disk is valid")
+        };
         let peers = cfg.nodes.iter().copied().filter(|&n| n != cfg.id).collect();
         let rng = ChaCha8Rng::seed_from_u64(cfg.seed);
-        let durable = log.last().map_or(0, |e| e.index);
+        let durable = log.last().map_or(snapshot.last_index, |e| e.index);
+        let applied = snapshot.last_index;
         let mut node = RaftNode {
             cfg,
             peers,
             disk,
             hs,
+            snapshot,
             log,
+            installed: None,
             role: Role::Follower,
             leader: None,
-            commit_index: 0,
-            last_applied: 0,
-            kv: KvStore::new(),
+            commit_index: applied,
+            last_applied: applied,
+            kv,
             election_elapsed: 0,
             election_deadline: 0,
             heartbeat_elapsed: 0,
@@ -236,25 +269,37 @@ impl RaftNode {
     }
 
     pub fn last_index(&self) -> Index {
-        self.log.last().map_or(0, |e| e.index)
+        self.log.last().map_or(self.snapshot.last_index, |e| e.index)
     }
 
     pub fn last_term(&self) -> Term {
-        self.log.last().map_or(0, |e| e.term)
+        self.log.last().map_or(self.snapshot.last_term, |e| e.term)
     }
 
+    /// Index of the latest snapshot (0 if none). Entries up to it are gone.
+    pub fn snapshot_index(&self) -> Index {
+        self.snapshot.last_index
+    }
+
+    /// Number of entries still kept in the log (after the snapshot).
+    pub fn log_len(&self) -> usize {
+        self.log.len()
+    }
+
+    /// An entry still in the log (not yet folded into a snapshot).
     pub fn entry(&self, index: Index) -> Option<&Entry> {
-        if index == 0 {
+        if index <= self.snapshot.last_index {
             return None;
         }
-        self.log.get((index - 1) as usize)
+        self.log.get((index - self.snapshot.last_index - 1) as usize)
     }
 
-    /// The term of the entry at `index`, or `None` if we don't have it.
-    /// Index 0 is the empty start of every log, with term 0.
+    /// The term of the entry at `index`, or `None` if we don't have it (or it
+    /// was folded into a snapshot). The snapshot's own last index still has a
+    /// known term; with no snapshot that's index 0, term 0.
     fn term_at(&self, index: Index) -> Option<Term> {
-        if index == 0 {
-            Some(0)
+        if index == self.snapshot.last_index {
+            Some(self.snapshot.last_term)
         } else {
             self.entry(index).map(|e| e.term)
         }
@@ -300,6 +345,13 @@ impl RaftNode {
         std::mem::take(&mut self.applied)
     }
 
+    /// If a snapshot from the leader replaced this node's state since the last
+    /// call, the index it covers. Entries up to it are never reported by
+    /// `take_applied`; the next applied entry follows it.
+    pub fn take_snapshot_installed(&mut self) -> Option<Index> {
+        self.installed.take()
+    }
+
     /// Advance this node's clock by one tick.
     pub fn tick(&mut self) {
         match self.role {
@@ -327,7 +379,7 @@ impl RaftNode {
         // Rule 1: anyone with a newer term wins. Adopt it and become a follower.
         if env.term > self.hs.term {
             let leader = match env.msg {
-                Message::AppendEntries { .. } => Some(env.from),
+                Message::AppendEntries { .. } | Message::InstallSnapshot { .. } => Some(env.from),
                 _ => None,
             };
             self.become_follower(env.term, leader);
@@ -339,7 +391,7 @@ impl RaftNode {
                 Message::RequestVote { .. } => {
                     self.send(env.from, Message::RequestVoteResponse { granted: false })
                 }
-                Message::AppendEntries { .. } => self.send(
+                Message::AppendEntries { .. } | Message::InstallSnapshot { .. } => self.send(
                     env.from,
                     Message::AppendEntriesResponse { success: false, match_index: 0 },
                 ),
@@ -364,6 +416,7 @@ impl RaftNode {
             Message::AppendEntriesResponse { success, match_index } => {
                 self.handle_append_response(env.from, success, match_index)
             }
+            Message::InstallSnapshot { snapshot } => self.handle_install_snapshot(env.from, snapshot),
         }
     }
 
@@ -472,12 +525,19 @@ impl RaftNode {
         }
     }
 
-    /// Send `peer` up to MAX_BATCH entries starting at index `from`.
+    /// Send `peer` up to MAX_BATCH entries starting at index `from`, or the
+    /// snapshot if those entries have already been folded into it.
     fn send_append(&mut self, peer: NodeId, from: Index) {
+        if from <= self.snapshot.last_index {
+            let s = self.sent_index.entry(peer).or_insert(0);
+            *s = (*s).max(self.snapshot.last_index);
+            let snapshot = self.snapshot.clone();
+            return self.send(peer, Message::InstallSnapshot { snapshot });
+        }
         let prev_log_index = from - 1;
         let prev_log_term = self.term_at(prev_log_index).expect("leader has its own log");
-        let entries: Vec<Entry> =
-            self.log.iter().skip(prev_log_index as usize).take(MAX_BATCH).cloned().collect();
+        let skip = (prev_log_index - self.snapshot.last_index) as usize;
+        let entries: Vec<Entry> = self.log.iter().skip(skip).take(MAX_BATCH).cloned().collect();
         let sent = prev_log_index + entries.len() as Index;
         let s = self.sent_index.entry(peer).or_insert(0);
         *s = (*s).max(sent);
@@ -542,9 +602,9 @@ impl RaftNode {
     fn handle_append_entries(
         &mut self,
         leader: NodeId,
-        prev_log_index: Index,
-        prev_log_term: Term,
-        entries: Vec<Entry>,
+        mut prev_log_index: Index,
+        mut prev_log_term: Term,
+        mut entries: Vec<Entry>,
         leader_commit: Index,
     ) {
         // Same term as ours, so the sender is the one leader of this term.
@@ -552,6 +612,19 @@ impl RaftNode {
         self.role = Role::Follower;
         self.leader = Some(leader);
         self.reset_election_timer();
+
+        // Part of this may already be inside our snapshot. A snapshot only holds
+        // committed entries, which match the leader's, so skip that part.
+        let snap = self.snapshot.last_index;
+        if prev_log_index < snap {
+            let covered = (snap - prev_log_index) as usize;
+            if covered >= entries.len() {
+                return self.send(leader, Message::AppendEntriesResponse { success: true, match_index: snap });
+            }
+            entries.drain(..covered);
+            prev_log_index = snap;
+            prev_log_term = self.snapshot.last_term;
+        }
 
         // Consistency check: we must already have the entry just before the
         // new ones, with the same term. If logs match at one index, they match
@@ -577,7 +650,7 @@ impl RaftNode {
         let skip = entries.iter().take_while(|e| self.term_at(e.index) == Some(e.term)).count();
         let new = &entries[skip..];
         if let Some(first) = new.first() {
-            self.log.truncate((first.index - 1) as usize);
+            self.log.truncate((first.index - 1 - snap) as usize);
             self.durable = self.durable.min(first.index - 1);
             self.log.extend_from_slice(new);
             self.disk.append_entries(new);
@@ -589,6 +662,50 @@ impl RaftNode {
             self.apply_committed();
         }
         self.send(leader, Message::AppendEntriesResponse { success: true, match_index: last_new });
+    }
+
+    /// The leader sent its snapshot because we're too far behind for entries.
+    fn handle_install_snapshot(&mut self, leader: NodeId, snapshot: Snapshot) {
+        self.role = Role::Follower;
+        self.leader = Some(leader);
+        self.reset_election_timer();
+        let index = snapshot.last_index;
+        if index <= self.commit_index {
+            // We already have everything it covers.
+            return self.send(leader, Message::AppendEntriesResponse { success: true, match_index: index });
+        }
+        // If our log agrees with the snapshot at its last entry, keep whatever we
+        // have after it; otherwise our log is no use and goes entirely.
+        if self.term_at(index) == Some(snapshot.last_term) {
+            self.log.drain(..(index - self.snapshot.last_index) as usize);
+        } else {
+            self.log.clear();
+        }
+        if !self.cfg.bugs.ignore_snapshot_data {
+            self.kv = serde_json::from_str(&snapshot.data).expect("leader sent a valid snapshot");
+        }
+        self.commit_index = index;
+        self.last_applied = index;
+        self.snapshot = snapshot;
+        self.disk.save_snapshot(&self.snapshot, &self.hs, &self.log);
+        self.durable = self.last_index();
+        self.installed = Some(index);
+        self.send(leader, Message::AppendEntriesResponse { success: true, match_index: index });
+    }
+
+    /// Once enough entries have been applied, fold them into a snapshot and
+    /// drop them from the log, so the log (and the disk) stop growing.
+    fn maybe_snapshot(&mut self) {
+        if self.last_applied - self.snapshot.last_index < self.cfg.snapshot_every {
+            return;
+        }
+        let index = self.last_applied;
+        let last_term = self.term_at(index).expect("applied entries are still in the log");
+        let data = serde_json::to_string(&self.kv).expect("the map serializes");
+        self.log.drain(..(index - self.snapshot.last_index) as usize);
+        self.snapshot = Snapshot { last_index: index, last_term, data };
+        self.disk.save_snapshot(&self.snapshot, &self.hs, &self.log);
+        self.durable = self.last_index();
     }
 
     /// Feed newly committed entries into the key-value map, in order.
@@ -603,6 +720,7 @@ impl RaftNode {
             self.last_applied = index;
             self.applied.push(Applied { index, term: entry.term, payload: entry.payload, result });
         }
+        self.maybe_snapshot();
     }
 
     fn send(&mut self, to: NodeId, msg: Message) {
@@ -752,6 +870,57 @@ mod tests {
         assert_eq!(n.last_index(), 2);
         assert_eq!(n.entry(2).unwrap().term, 2);
         assert_eq!(n.kv().get("k").map(String::as_str), Some("B"));
+    }
+
+    #[test]
+    fn far_behind_follower_gets_a_snapshot() {
+        let disks: Vec<MemDisk> = (0..3).map(|_| MemDisk::new()).collect();
+        let cfg = |id: NodeId| {
+            let mut c = Config::new(id, vec![1, 2, 3], id);
+            c.snapshot_every = 10;
+            c
+        };
+        let mut nodes: Vec<RaftNode> =
+            (1..=3).map(|id| RaftNode::new(cfg(id), Box::new(disks[(id - 1) as usize].clone()))).collect();
+        run(&mut nodes, 100);
+        let l = leader(&nodes);
+        let f = (l + 1) % 3;
+        // Cut the follower off while 100 commands commit without it.
+        for i in 0..100 {
+            nodes[l].propose(9, i, put(&format!("k{}", i % 13), &format!("v{i}"))).unwrap();
+            for _ in 0..3 {
+                let mut msgs = Vec::new();
+                for (j, n) in nodes.iter_mut().enumerate() {
+                    if j != f {
+                        n.tick();
+                        msgs.extend(n.take_messages());
+                    }
+                }
+                msgs.retain(|m| m.to != (f + 1) as NodeId);
+                let mut queue = msgs;
+                while !queue.is_empty() {
+                    let mut next = Vec::new();
+                    for env in queue {
+                        let to = &mut nodes[(env.to - 1) as usize];
+                        to.step(env);
+                        next.extend(to.take_messages().into_iter().filter(|m| m.to != (f + 1) as NodeId));
+                    }
+                    queue = next;
+                }
+            }
+        }
+        assert!(nodes[l].snapshot_index() >= 90, "leader should have compacted");
+        assert!(nodes[l].log_len() < 20, "leader's log should stay short");
+        assert_eq!(nodes[f].kv().len(), 0);
+        // Reconnect: the entries it needs are gone, so it must get the snapshot.
+        run(&mut nodes, 50);
+        assert!(nodes[f].snapshot_index() >= 90, "follower should have installed a snapshot");
+        assert_eq!(nodes[f].kv(), nodes[l].kv());
+        // And a restart from its disk comes back from that snapshot.
+        let snap = nodes[f].snapshot_index();
+        nodes[f] = RaftNode::new(cfg((f + 1) as NodeId), Box::new(disks[f].clone()));
+        assert_eq!(nodes[f].last_applied(), snap);
+        assert_eq!(nodes[f].kv().len(), 13);
     }
 
     #[test]
