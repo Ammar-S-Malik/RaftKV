@@ -45,6 +45,15 @@ impl KvStore {
         }
     }
 
+    /// Answer a read-only command without needing `&mut self`.
+    /// Returns `None` for write commands, which must go through `apply`.
+    pub fn apply_read(&self, cmd: &Command) -> Option<String> {
+        match cmd {
+            Command::Get { key } => self.data.get(key).cloned(),
+            _ => None,
+        }
+    }
+
     pub fn get(&self, key: &str) -> Option<&String> {
         self.data.get(key)
     }
