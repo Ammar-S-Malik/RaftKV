@@ -72,6 +72,19 @@ pub enum Message {
     RequestVoteResponse {
         granted: bool,
     },
+    /// "Would you vote for me if I stood?" Sent before a real election, with
+    /// the term the sender would stand in, which it has not taken yet. Asking
+    /// changes nothing on either side, so a node cut off from the cluster can
+    /// ask all it likes without pushing terms up (pre-vote, dissertation 9.6).
+    PreVote {
+        last_log_index: Index,
+        last_log_term: Term,
+    },
+    /// A yes comes back with the term that was asked about; a no with the
+    /// answerer's own term.
+    PreVoteResponse {
+        granted: bool,
+    },
     /// "Here are log entries that come after (prev_log_index, prev_log_term)."
     /// With no entries, it's a heartbeat: "I'm still the leader."
     AppendEntries {
@@ -105,6 +118,8 @@ pub struct Envelope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
     Follower,
+    /// Asking whether it could win an election, before starting one (pre-vote).
+    PreCandidate,
     Candidate,
     Leader,
 }
@@ -137,6 +152,9 @@ pub struct Bugs {
     /// Let messages out without syncing the disk first, so a node can promise
     /// something (a vote, a stored entry) that a crash then makes it forget.
     pub send_before_sync: bool,
+    /// Grant pre-votes even while still hearing from a leader, so a node that
+    /// rejoins after being cut off can depose a healthy leader.
+    pub pre_vote_ignores_leader: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +176,11 @@ pub struct Config {
     /// it has gone unused this long, in the leader-clock milliseconds that
     /// `propose_at` writes into the log. `None`: never.
     pub session_ttl: Option<u64>,
+    /// Ask for pre-votes before starting an election.
+    pub pre_vote: bool,
+    /// A leader that hasn't heard from a majority for an election timeout
+    /// steps down (check-quorum, dissertation 6.2).
+    pub check_quorum: bool,
     pub bugs: Bugs,
 }
 
@@ -173,6 +196,8 @@ impl Config {
             seed,
             snapshot_every: 10_000,
             session_ttl: Some(60 * 60 * 1000),
+            pre_vote: true,
+            check_quorum: true,
             bugs: Bugs::default(),
         }
     }
@@ -201,6 +226,10 @@ pub struct RaftNode {
     election_deadline: u64,
     heartbeat_elapsed: u64,
     votes: BTreeSet<NodeId>,
+    /// Leader only: peers heard from since the last check-quorum round, and
+    /// ticks since that round started.
+    recent_active: BTreeSet<NodeId>,
+    quorum_elapsed: u64,
     // Leader only, reset on every election win:
     /// Next index to send to each follower.
     next_index: BTreeMap<NodeId, Index>,
@@ -259,6 +288,8 @@ impl RaftNode {
             election_deadline: 0,
             heartbeat_elapsed: 0,
             votes: BTreeSet::new(),
+            recent_active: BTreeSet::new(),
+            quorum_elapsed: 0,
             next_index: BTreeMap::new(),
             match_index: BTreeMap::new(),
             sent_index: BTreeMap::new(),
@@ -404,16 +435,34 @@ impl RaftNode {
         self.ticks += 1;
         match self.role {
             Role::Leader => {
+                if self.cfg.check_quorum {
+                    self.quorum_elapsed += 1;
+                    if self.quorum_elapsed >= self.cfg.election_timeout.1 {
+                        self.quorum_elapsed = 0;
+                        let heard = std::mem::take(&mut self.recent_active).len() + 1;
+                        if heard < self.quorum() {
+                            // Cut off from most of the cluster: another leader may
+                            // well be serving it by now. Stop acting as leader.
+                            let term = self.hs.term;
+                            self.become_follower(term, None);
+                            return;
+                        }
+                    }
+                }
                 self.heartbeat_elapsed += 1;
                 if self.heartbeat_elapsed >= self.cfg.heartbeat_interval {
                     self.heartbeat_elapsed = 0;
                     self.broadcast_append();
                 }
             }
-            Role::Follower | Role::Candidate => {
+            Role::Follower | Role::PreCandidate | Role::Candidate => {
                 self.election_elapsed += 1;
                 if self.election_elapsed >= self.election_deadline {
-                    self.campaign();
+                    if self.cfg.pre_vote {
+                        self.pre_campaign();
+                    } else {
+                        self.campaign();
+                    }
                 }
             }
         }
@@ -424,8 +473,18 @@ impl RaftNode {
         if env.to != self.cfg.id {
             return;
         }
+        // A pre-vote request carries a term nobody has taken yet, and a yes to
+        // one carries the term asked about: neither moves anyone's term.
+        let pre_vote = match env.msg {
+            Message::PreVote { .. } => true,
+            Message::PreVoteResponse { granted } => granted,
+            _ => false,
+        };
+        if self.role == Role::Leader && env.term == self.hs.term {
+            self.recent_active.insert(env.from);
+        }
         // Rule 1: anyone with a newer term wins. Adopt it and become a follower.
-        if env.term > self.hs.term {
+        if env.term > self.hs.term && !pre_vote {
             let leader = match env.msg {
                 Message::AppendEntries { .. } | Message::InstallSnapshot { .. } => Some(env.from),
                 _ => None,
@@ -437,6 +496,7 @@ impl RaftNode {
         if env.term < self.hs.term {
             match env.msg {
                 Message::RequestVote { .. } => self.send(env.from, Message::RequestVoteResponse { granted: false }),
+                Message::PreVote { .. } => self.send(env.from, Message::PreVoteResponse { granted: false }),
                 Message::AppendEntries { .. } | Message::InstallSnapshot { .. } => {
                     self.send(env.from, Message::AppendEntriesResponse { success: false, match_index: 0 })
                 }
@@ -447,6 +507,17 @@ impl RaftNode {
         match env.msg {
             Message::RequestVote { last_log_index, last_log_term } => {
                 self.handle_request_vote(env.from, last_log_index, last_log_term)
+            }
+            Message::PreVote { last_log_index, last_log_term } => {
+                self.handle_pre_vote(env.from, env.term, last_log_index, last_log_term)
+            }
+            Message::PreVoteResponse { granted } => {
+                if self.role == Role::PreCandidate && granted && env.term == self.hs.term + 1 {
+                    self.votes.insert(env.from);
+                    if self.votes.len() >= self.quorum() {
+                        self.campaign();
+                    }
+                }
             }
             Message::RequestVoteResponse { granted } => {
                 if self.role == Role::Candidate && granted {
@@ -487,6 +558,43 @@ impl RaftNode {
         }
     }
 
+    /// Election timeout with pre-vote on: first ask whether we could win.
+    /// Nothing durable changes (no new term, no vote), so a node that can't
+    /// reach a majority just keeps asking, harmlessly.
+    fn pre_campaign(&mut self) {
+        self.role = Role::PreCandidate;
+        self.leader = None;
+        self.votes.clear();
+        self.votes.insert(self.cfg.id);
+        self.reset_election_timer();
+        if self.votes.len() >= self.quorum() {
+            return self.campaign();
+        }
+        let (last_log_index, last_log_term) = (self.last_index(), self.last_term());
+        let term = self.hs.term + 1;
+        for p in self.peers.clone() {
+            self.send_at(term, p, Message::PreVote { last_log_index, last_log_term });
+        }
+    }
+
+    /// Would we vote for this candidate in `term`? Only if its log is at least
+    /// as up to date as ours, and we haven't heard from a leader within the
+    /// shortest election timeout (if we have, the cluster has a working leader
+    /// and doesn't need a new one).
+    fn handle_pre_vote(&mut self, candidate: NodeId, term: Term, last_log_index: Index, last_log_term: Term) {
+        let log_ok = last_log_term > self.last_term()
+            || (last_log_term == self.last_term() && last_log_index >= self.last_index());
+        let leader_quiet = self.cfg.bugs.pre_vote_ignores_leader
+            || (self.role != Role::Leader
+                && (self.leader.is_none() || self.election_elapsed >= self.cfg.election_timeout.0));
+        let granted = term > self.hs.term && log_ok && leader_quiet;
+        if granted {
+            self.send_at(term, candidate, Message::PreVoteResponse { granted: true });
+        } else {
+            self.send(candidate, Message::PreVoteResponse { granted: false });
+        }
+    }
+
     fn handle_request_vote(&mut self, candidate: NodeId, last_log_index: Index, last_log_term: Term) {
         // Only vote for a candidate whose log is at least as up to date as ours,
         // so a new leader always has every committed entry.
@@ -524,6 +632,8 @@ impl RaftNode {
         self.role = Role::Leader;
         self.leader = Some(self.cfg.id);
         self.heartbeat_elapsed = 0;
+        self.recent_active.clear();
+        self.quorum_elapsed = 0;
         self.snapshot_in_flight.clear();
         let last = self.last_index();
         for &p in &self.peers {
@@ -782,7 +892,13 @@ impl RaftNode {
     }
 
     fn send(&mut self, to: NodeId, msg: Message) {
-        self.outbox.push(Envelope { from: self.cfg.id, to, term: self.hs.term, msg });
+        let term = self.hs.term;
+        self.send_at(term, to, msg);
+    }
+
+    /// Send with a term other than our own (pre-vote messages only).
+    fn send_at(&mut self, term: Term, to: NodeId, msg: Message) {
+        self.outbox.push(Envelope { from: self.cfg.id, to, term, msg });
     }
 }
 
@@ -1017,6 +1133,88 @@ mod tests {
         // Heartbeats go out every 5 ticks, so re-sending on each would be ~50
         // copies. One per SNAPSHOT_RETRY_TICKS (100) is about 3.
         assert!((1..=4).contains(&snapshots_to_f), "sent {snapshots_to_f} snapshots");
+    }
+
+    /// Run ticks, dropping every message for which `blocked(from, to)` is true.
+    fn run_cut(nodes: &mut [RaftNode], ticks: usize, blocked: impl Fn(NodeId, NodeId) -> bool) {
+        for _ in 0..ticks {
+            let mut msgs = Vec::new();
+            for n in nodes.iter_mut() {
+                n.tick();
+                msgs.extend(n.take_messages());
+            }
+            let mut queue: Vec<Envelope> = msgs.into_iter().filter(|m| !blocked(m.from, m.to)).collect();
+            while !queue.is_empty() {
+                let mut next = Vec::new();
+                for env in queue {
+                    let to = &mut nodes[(env.to - 1) as usize];
+                    to.step(env);
+                    next.extend(to.take_messages().into_iter().filter(|m| !blocked(m.from, m.to)));
+                }
+                queue = next;
+            }
+        }
+    }
+
+    /// Run ticks with node `cut` (an index) unable to send or receive anything.
+    fn run_without(nodes: &mut [RaftNode], cut: usize, ticks: usize) {
+        let cut = (cut + 1) as NodeId;
+        run_cut(nodes, ticks, |from, to| from == cut || to == cut);
+    }
+
+    /// Only the link between the leader and one follower breaks; that follower
+    /// can still reach the other one. Returns how much the term went up, and
+    /// whether the leader changed, by the time the link is back and settled.
+    fn lose_link_to_leader(change: impl Fn(&mut Config)) -> (Term, bool) {
+        let mut nodes: Vec<RaftNode> = (1..=3)
+            .map(|id| {
+                let mut c = Config::new(id, vec![1, 2, 3], id);
+                change(&mut c);
+                RaftNode::new(c, Box::new(MemDisk::new()))
+            })
+            .collect();
+        run(&mut nodes, 100);
+        let l = leader(&nodes);
+        let term = nodes[l].term();
+        let (a, b) = ((l + 1) as NodeId, ((l + 1) % 3 + 1) as NodeId);
+        run_cut(&mut nodes, 500, |from, to| (from, to) == (a, b) || (from, to) == (b, a)); // ~15 election timeouts
+        run(&mut nodes, 200);
+        let l2 = leader(&nodes);
+        (nodes[l2].term() - term, l2 != l)
+    }
+
+    #[test]
+    fn node_that_loses_the_leader_does_not_disrupt_the_cluster() {
+        assert_eq!(lose_link_to_leader(|_| {}), (0, false), "with pre-vote, the cluster should not notice");
+        // The test can fail: without pre-vote, the cut-off follower keeps
+        // starting elections through the other follower and deposes the leader.
+        let (rise, _) = lose_link_to_leader(|c| c.pre_vote = false);
+        assert!(rise > 0, "without pre-vote the term should have gone up");
+        // And the planted bug, pre-votes granted while a leader is active, is caught.
+        let (rise, _) = lose_link_to_leader(|c| c.bugs.pre_vote_ignores_leader = true);
+        assert!(rise > 0, "the planted pre-vote bug was not caught");
+    }
+
+    #[test]
+    fn leader_cut_off_from_the_majority_steps_down() {
+        let mut nodes: Vec<RaftNode> = (1..=3).map(|id| node(id, 3)).collect();
+        run(&mut nodes, 100);
+        let l = leader(&nodes);
+        // Two maximum election timeouts is enough for one full check-quorum round.
+        run_without(&mut nodes, l, 60);
+        assert_ne!(nodes[l].role(), Role::Leader, "a cut-off leader should step down");
+        // Without check-quorum it never finds out.
+        let mut nodes: Vec<RaftNode> = (1..=3)
+            .map(|id| {
+                let mut c = Config::new(id, vec![1, 2, 3], id);
+                c.check_quorum = false;
+                RaftNode::new(c, Box::new(MemDisk::new()))
+            })
+            .collect();
+        run(&mut nodes, 100);
+        let l = leader(&nodes);
+        run_without(&mut nodes, l, 60);
+        assert_eq!(nodes[l].role(), Role::Leader);
     }
 
     #[test]

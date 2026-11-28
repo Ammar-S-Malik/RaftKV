@@ -83,6 +83,10 @@ pub struct SimConfig {
     pub snapshot_every: u64,
     /// Print what happens, tick by tick.
     pub verbose: bool,
+    /// Nodes ask for pre-votes before elections.
+    pub pre_vote: bool,
+    /// Leaders that lose touch with a majority step down.
+    pub check_quorum: bool,
     /// Deliberate bugs to switch on (for testing the checks).
     pub bugs: Bugs,
 }
@@ -114,6 +118,10 @@ impl SimConfig {
             client_give_up: 1000,
             session_ttl: [None, Some(15_000)][rng.gen_range(0..2)],
             long_pause_rate: rng.gen_range(0.0..0.03),
+            // Mostly on (the default), sometimes off, so both paths stay tested.
+            // Taken from the seed directly so the draws above don't change.
+            pre_vote: !seed.is_multiple_of(4),
+            check_quorum: !seed.is_multiple_of(3),
         }
     }
 }
@@ -289,6 +297,8 @@ impl Sim {
                 c.bugs = cfg.bugs.clone();
                 c.snapshot_every = cfg.snapshot_every;
                 c.session_ttl = cfg.session_ttl;
+                c.pre_vote = cfg.pre_vote;
+                c.check_quorum = cfg.check_quorum;
                 c
             })
             .collect();
@@ -754,7 +764,7 @@ impl Sim {
                 match role {
                     Role::Leader => self.log(|| format!("node {id} became leader of term {term}")),
                     Role::Candidate => self.log(|| format!("node {id} started an election for term {term}")),
-                    Role::Follower => {}
+                    Role::Follower | Role::PreCandidate => {}
                 }
             }
             if role == Role::Leader {
@@ -847,6 +857,8 @@ impl Sim {
                     Message::AppendEntries { entries, .. } => 4 + 16 * entries.len() as u64,
                     Message::AppendEntriesResponse { match_index, .. } => 5 + 16 * match_index,
                     Message::InstallSnapshot { snapshot } => 9 + 16 * snapshot.last_index,
+                    Message::PreVote { .. } => 10,
+                    Message::PreVoteResponse { granted } => 11 + *granted as u64,
                 };
                 [env.from, env.to, env.term, kind]
             }

@@ -128,7 +128,9 @@ impl Drop for Cluster {
 #[test]
 fn leader_that_steps_down_answers_waiting_clients_at_once() {
     // A long request timeout, so only stepping down can explain a quick answer.
-    let extra = ["--request-timeout-ms", "60000"];
+    // Check-quorum (Phase 8) would make the leader step down on its own as soon
+    // as the followers die; switch it off to test stepping down on a newer term.
+    let extra = ["--request-timeout-ms", "60000", "--no-check-quorum"];
     let mut cluster = Cluster::start("stepdown", &extra);
     let leader = cluster.leader();
     let followers: Vec<u64> = (1..=3).filter(|&id| id != leader).collect();
@@ -167,7 +169,9 @@ fn leader_that_steps_down_answers_waiting_clients_at_once() {
 
 #[test]
 fn cut_off_leader_gives_up_after_the_request_timeout() {
-    let extra = ["--request-timeout-ms", "1500"];
+    // Without check-quorum (Phase 8), so the leader stays leader and only the
+    // request timeout can answer the client.
+    let extra = ["--request-timeout-ms", "1500", "--no-check-quorum"];
     let mut cluster = Cluster::start("timeout", &extra);
     let leader = cluster.leader();
     for f in (1..=3).filter(|&id| id != leader) {

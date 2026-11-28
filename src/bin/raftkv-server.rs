@@ -104,13 +104,15 @@ struct Args {
     snapshot_every: u64,
     request_timeout: Duration,
     cluster_token: Option<String>,
+    pre_vote: bool,
+    check_quorum: bool,
 }
 
 fn usage(err: &str) -> ! {
     if !err.is_empty() {
         eprintln!("error: {err}");
     }
-    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR] [--snapshot-every N] [--request-timeout-ms N] [--cluster-token TOKEN]");
+    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR] [--snapshot-every N] [--request-timeout-ms N] [--cluster-token TOKEN] [--no-pre-vote] [--no-check-quorum]");
     std::process::exit(2);
 }
 
@@ -118,6 +120,7 @@ fn parse_args() -> Args {
     let (mut id, mut peers, mut listen, mut data) = (None, BTreeMap::new(), None, None);
     let mut snapshot_every = 10_000u64;
     let mut request_timeout = Duration::from_secs(5);
+    let (mut pre_vote, mut check_quorum) = (true, true);
     let mut cluster_token = std::env::var("RAFTKV_CLUSTER_TOKEN").ok().filter(|t| !t.is_empty());
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -141,6 +144,8 @@ fn parse_args() -> Args {
                 request_timeout = Duration::from_millis(ms);
             }
             "--cluster-token" => cluster_token = Some(value()),
+            "--no-pre-vote" => pre_vote = false,
+            "--no-check-quorum" => check_quorum = false,
             "-h" | "--help" => usage(""),
             other => usage(&format!("unknown argument {other}")),
         }
@@ -150,7 +155,7 @@ fn parse_args() -> Args {
         usage("--peers must include this node's own id and address");
     }
     let data = data.unwrap_or_else(|| PathBuf::from(format!("data/n{id}")));
-    Args { id, peers, listen, data, snapshot_every, request_timeout, cluster_token }
+    Args { id, peers, listen, data, snapshot_every, request_timeout, cluster_token, pre_vote, check_quorum }
 }
 
 /// A client request on its way to the driver, with where to send the answer.
@@ -179,6 +184,8 @@ async fn main() -> std::io::Result<()> {
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 ^ id;
     let mut cfg = Config::new(id, args.peers.keys().copied().collect(), seed);
     cfg.snapshot_every = args.snapshot_every;
+    cfg.pre_vote = args.pre_vote;
+    cfg.check_quorum = args.check_quorum;
     let node = RaftNode::new(cfg, Box::new(disk));
     log(
         id,
@@ -339,6 +346,7 @@ async fn driver(
             match node.role() {
                 Role::Leader => log(id, format!("became LEADER of term {}", node.term())),
                 Role::Candidate => log(id, format!("started an election for term {}", node.term())),
+                Role::PreCandidate => log(id, format!("asking for pre-votes in term {}", node.term())),
                 Role::Follower => log(id, format!("follower in term {}", node.term())),
             }
         }
