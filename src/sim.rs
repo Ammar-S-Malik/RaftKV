@@ -220,6 +220,9 @@ impl Sim {
 
     /// Check the safety rule after every event: at most one leader per term.
     fn observe(&mut self) {
+        if !self.violations.is_empty() {
+            return; // Report only the first broken rule.
+        }
         for i in 0..self.nodes.len() {
             let (id, role, term) = (self.nodes[i].id(), self.nodes[i].role(), self.nodes[i].term());
             if self.last_role[i] != (role, term) {

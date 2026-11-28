@@ -1,0 +1,80 @@
+//! Run the deterministic simulator from the command line.
+//!
+//!     raftkv-sim                      run seeds 0..1000 and summarize
+//!     raftkv-sim --seeds 10000        run seeds 0..10000
+//!     raftkv-sim --start 5000 --seeds 100
+//!     raftkv-sim --seed 42 --verbose  replay one seed and print what happened
+//!     raftkv-sim --bug-vote-twice     turn on a deliberate bug to watch it get caught
+
+use raftkv::sim::{run_seeds, Sim, SimConfig};
+
+fn usage() -> ! {
+    eprintln!("usage: raftkv-sim [--seeds N] [--start S] [--seed S [--verbose]] [--bug-vote-twice]");
+    std::process::exit(2);
+}
+
+fn main() {
+    let (mut seeds, mut start, mut one, mut verbose, mut bug) = (1000u64, 0u64, None, false, false);
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let mut num = || it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| usage());
+        match flag.as_str() {
+            "--seeds" => seeds = num(),
+            "--start" => start = num(),
+            "--seed" => one = Some(num()),
+            "--verbose" | "-v" => verbose = true,
+            "--bug-vote-twice" => bug = true,
+            _ => usage(),
+        }
+    }
+    let make = |seed| {
+        let mut c = SimConfig::random(seed);
+        c.bug_vote_twice = bug;
+        c
+    };
+
+    if let Some(seed) = one {
+        let mut cfg = make(seed);
+        cfg.verbose = verbose;
+        println!(
+            "seed {seed}: {} nodes, {:.0}% loss, {:.0}% duplicates, delay {}-{} ticks",
+            cfg.nodes,
+            cfg.drop_rate * 100.0,
+            cfg.duplicate_rate * 100.0,
+            cfg.min_delay,
+            cfg.max_delay
+        );
+        let r = Sim::new(cfg).run();
+        println!(
+            "{} leaders elected, highest term {}, final leader {:?}, {} messages, trace {:016x}",
+            r.terms_with_leader, r.highest_term, r.final_leader, r.messages_delivered, r.trace_hash
+        );
+        if r.passed() {
+            println!("PASS");
+        } else {
+            for v in &r.violations {
+                println!("VIOLATION: {v}");
+            }
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let t = std::time::Instant::now();
+    let reports = run_seeds(start..start + seeds, make);
+    let failed: Vec<_> = reports.iter().filter(|r| !r.passed()).collect();
+    let terms: usize = reports.iter().map(|r| r.terms_with_leader).sum();
+    println!(
+        "{seeds} seeds in {:.1}s: {} passed, {} failed, {terms} elected terms checked",
+        t.elapsed().as_secs_f64(),
+        reports.len() - failed.len(),
+        failed.len()
+    );
+    for r in failed.iter().take(20) {
+        println!("  seed {}: {}", r.seed, r.violations.join("; "));
+    }
+    if !failed.is_empty() {
+        println!("replay one with: raftkv-sim --seed {} --verbose", failed[0].seed);
+        std::process::exit(1);
+    }
+}
