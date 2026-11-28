@@ -1,47 +1,101 @@
-# Raft Key-Value Store
+# raftkv
 
-A distributed key-value store written in Rust, built from scratch on the
-[Raft consensus algorithm](https://raft.github.io/). It is being built in phases,
-each with a concrete, tested definition of "done".
+A linearizable, fault-tolerant key-value store in Rust, built from scratch on the
+[Raft consensus algorithm](https://raft.github.io/raft.pdf). There is no consensus library;
+leader election, log replication, snapshots, durable storage, the network layer, and the
+testing infrastructure are all implemented here, in about 4,000 lines.
 
-## The idea in one picture
+The core Raft implementation is a pure state machine with no I/O. That lets the exact same code
+run in a **deterministic simulator**, where it has been tested against more than 100,000 randomized
+fault scenarios with a **linearizability checker**, and in a real **tokio/TCP cluster**.
 
-Picture three friends, each with their own copy of the same notebook. One friend
-is the **leader**: everyone tells the leader what to write, and the leader tells
-the others. Something only counts as written once **most** of the friends have
-copied it down. If the leader falls asleep, the rest **vote** for a new one. As
-long as most of the friends are awake, the notebook is never lost and never
-disagrees with itself.
+## Highlights
 
-That's Raft. The notebook is a log of commands (`put`, `get`, `delete`), and each
-node replays that log into its own in-memory key-value map.
+- **Raft from the paper:** leader election, log replication with conflict back-off, the
+  current-term commit rule (Figure 8), snapshots with `InstallSnapshot`, and log compaction.
+- **Linearizable reads and writes**, verified by a Wing-Gong/Lowe checker (the approach used by
+  Knossos and Porcupine) over every client operation in every simulated run.
+- **Exactly-once semantics:** clients number their requests, and the state machine deduplicates
+  retries and network duplicates (Raft dissertation, section 6.3).
+- **Deterministic simulation testing:** a single seed controls message loss, duplication, delay and
+  reordering, network partitions, node crashes and restarts, and client behaviour. Any failure
+  replays exactly.
+- **Durability:** a checksummed write-ahead log with group commit and torn-write recovery. No
+  acknowledged write is lost to `kill -9`.
+- **Leader failover in about 430 ms** under load, with zero lost writes.
+- **Benchmarked against etcd** on the same hardware, using the same load generator.
 
-## Roadmap
+## Architecture
 
-| Phase | What gets built | Done when | Status |
-|---|---|---|---|
-| 1 | Single-node store: get/put/delete, client protocol, write-ahead log with `fsync` | It survives `kill -9` without losing acknowledged writes | Done |
-| 2 | Raft leader election, run in a deterministic simulator | Exactly one leader per term, across 10,000 random seeds | Done |
-| 3 | Log replication and commit | Every node applies the same commands in the same order, under message loss | Done |
-| 4 | Linearizability checker plus fault injection: partitions, crashes, restarts | Thousands of seeded runs with no violations, and any failing seed replays exactly | Done |
-| 5 | Real networked cluster with tokio and TCP, a CLI client, Docker Compose 3-node setup | You can kill the leader mid-benchmark and the cluster recovers | Done |
-| 6 | Snapshots and log compaction, then benchmarks against etcd on the same hardware | A throughput and latency table | Done |
-| Stretch | Fast reads through leader leases, membership changes, sharding with multiple Raft groups | | |
+```
+            clients (CLI, benchmark, library)
+                         |
+                  JSON lines over TCP
+                         |
+   +---------------------v----------------------+
+   |               raftkv-server                |     one process per node
+   |                                            |
+   |   connection tasks --> event channel       |
+   |                            |               |
+   |                     +------v------+        |
+   |      10 ms tick --> |  RaftNode   | -----> peer sender tasks --> other nodes
+   |                     | (raft.rs)   |        |
+   |                     +------+------+        |
+   |                            |               |
+   |          KvStore (kv.rs)   |   FileDisk (storage.rs)
+   |          applied commands  |   term, vote, log, snapshots
+   |                            |   on a checksummed WAL (wal.rs)
+   +--------------------------------------------+
+```
 
-Each finished phase has a plain-English write-up in [`docs/`](docs/):
+- **`RaftNode` has no I/O.** Time advances only through `tick()`, messages arrive only through
+  `step()`, and output is drained with `take_messages()` and `take_applied()`. Storage is behind a
+  small `Disk` trait, with an in-memory implementation for the simulator and a file-backed one for
+  the server.
+- **One driver task owns the node.** It processes a batch of events, fsyncs **once** for the whole
+  batch, and only then sends messages and answers clients (group commit).
+- **Durability before visibility.** A node never sends a message that depends on state it hasn't
+  fsynced, and a leader counts its own copy of an entry towards a majority only once it's durable.
+- **Reads go through the log**, which makes them linearizable without relying on clocks.
 
-- [Phase 1: A single-node store that survives crashes](docs/phase-1.md)
-- [Phase 2: Leader election, tested in a simulator](docs/phase-2.md)
-- [Phase 3: Log replication and commit](docs/phase-3.md)
-- [Phase 4: Linearizability checker and fault injection](docs/phase-4.md)
-- [Phase 5: A real networked cluster](docs/phase-5.md)
-- [Phase 6: Snapshots, log compaction, and benchmarks against etcd](docs/phase-6.md)
+## Correctness testing
+
+`cargo test` runs 40 tests, including:
+
+| Test | What it checks |
+|---|---|
+| Crash recovery | 8 clients write while the single-node server is `kill -9`ed five times; every acknowledged write must survive. |
+| Election safety | 10,000 seeded simulations on lossy, partitioned networks: never two leaders in a term, and a single stable leader once the network heals. |
+| State machine safety | 10,000 seeds: every apply on every node is cross-checked, so no two nodes ever apply different commands at the same index. |
+| Linearizability | 10,000 seeds with loss, duplication, partitions, crashes and restarts: the full client history must be linearizable. |
+| Failover | 3 real server processes under load; the leader is force-killed. Writes must resume quickly and every acknowledged write must read back. |
+| Snapshots | 10,000 seeds snapshotting every 1-50 entries, plus a real cluster where a node that missed 20,000 writes catches up by snapshot (in under a second). |
+
+**The checks are themselves tested.** The simulator can switch on deliberately planted bugs
+(double voting, skipping the log-matching check, stale local reads, ignoring snapshot data), and the
+test suite asserts that each one is caught.
+
+Beyond the test suite, 110,000 simulated seeds were run from the command line with no violations:
+over 15 million client operations checked and over 360,000 node crashes.
+
+### Bugs found by the simulator
+
+Testing found real bugs during development. These are written up in [`docs/`](docs/):
+
+- **Duplicate execution:** a request that the network delivered twice was applied twice, which broke
+  linearizability. Fixed with client sessions and per-client deduplication.
+- **Unsafe client retry logic:** a client treated a "not leader" reply to one copy of a request as proof
+  that no copy had run. Fixed by always retrying the same numbered request.
+- **Leader durability:** the leader counted its own un-fsynced entry towards a majority, so a crash could
+  lose a committed write. Fixed by tracking the durable index separately.
+- **Liveness:** with message delays longer than the election timeout, lagging nodes kept forcing
+  elections. Diagnosed by replaying the failing seed.
 
 ## Benchmarks
 
-A 3-node raftkv cluster and a 3-node etcd v3.7.4 cluster on the same machine (Intel Core
-i5-14400F, NVMe SSD, Windows 11), driven by the same benchmark tool: 1,000 keys, 100-byte
-values, median of three 10-second runs, zero errors. All reads are linearizable.
+3-node raftkv and 3-node etcd v3.7.4 clusters on the same machine (Intel Core i5-14400F, NVMe SSD,
+Windows 11), both driven by the same load generator: 1,000 keys, 100-byte values, median of three
+10-second runs, zero errors. All reads are linearizable.
 
 | Workload | raftkv ops/s | raftkv p50 / p99 (ms) | etcd ops/s | etcd p50 / p99 (ms) |
 |---|---:|---:|---:|---:|
@@ -51,17 +105,35 @@ values, median of three 10-second runs, zero errors. All reads are linearizable.
 | Reads, 64 clients | 3,532 | 18.03 / 36.43 | 6,793 | 8.22 / 31.64 |
 | 50/50 mix, 64 clients | 3,516 | 18.07 / 32.36 | 2,013 | 28.95 / 67.00 |
 
-raftkv is ahead on concurrent writes; etcd is about twice as fast on reads, because it
-answers linearizable reads without writing to its log (ReadIndex), while raftkv sends every
-read through the log. etcd was driven through its JSON HTTP gateway rather than gRPC. See
-[Phase 6](docs/phase-6.md) for the full method and caveats. To run it yourself:
-`scripts\benchmark.ps1 [-Etcd path\to\etcd.exe]`.
+- **Concurrent writes:** raftkv achieves about 43% more throughput and about half the p99 latency. Both systems
+  batch fsyncs. etcd also maintains a multi-version store on disk, so it does more work per write.
+- **Reads:** etcd is about 2x faster, because it serves linearizable reads with ReadIndex (confirming
+  leadership with a quorum, without writing to the log), while raftkv sends reads through the log.
+- **Caveats:** etcd was driven through its JSON HTTP gateway rather than native gRPC, so its numbers are
+  likely conservative. All processes shared one machine and loopback networking, and Windows fsync
+  latency dominates single-client writes for both systems.
 
-## Quick start
+Full method and analysis: [`docs/phase-6.md`](docs/phase-6.md).
 
-Requires a recent stable [Rust toolchain](https://rustup.rs/).
+**Failover under load** (32 clients, leader force-killed at t=8s):
 
-Start a 3-node cluster, one node per terminal:
+```
+t=  8s     1866 ops/s  p50   15.95 ms  p99   20.98 ms
+t=  9s     1514 ops/s  p50   14.29 ms  p99  438.85 ms    <- leader killed, new leader elected
+t= 10s     2351 ops/s  p50   14.01 ms  p99   17.94 ms
+total: 43397 ops in 20s, 0 errors; longest stall 427 ms
+```
+
+## Getting started
+
+Requires a stable [Rust toolchain](https://rustup.rs/).
+
+```sh
+cargo build --release
+cargo test
+```
+
+Start a 3-node cluster (one terminal per node):
 
 ```sh
 cargo run --release --bin raftkv-server -- --id 1 --peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003
@@ -69,143 +141,103 @@ cargo run --release --bin raftkv-server -- --id 2 --peers 1=127.0.0.1:7001,2=127
 cargo run --release --bin raftkv-server -- --id 3 --peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003
 ```
 
-Talk to it from another terminal. The client finds the leader on its own:
+Use it (the client finds the leader and follows redirects):
 
 ```sh
-export RAFTKV_CLUSTER=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003   # PowerShell: $env:RAFTKV_CLUSTER = "..."
+export RAFTKV_CLUSTER=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003
 cargo run --release --bin raftkv-cli -- put color blue
 cargo run --release --bin raftkv-cli -- get color
 cargo run --release --bin raftkv-cli -- status
 ```
 
-Benchmark it, then kill the leader in the middle and watch it recover:
+Load-test it:
 
 ```sh
-cargo run --release --bin raftkv-bench -- --cluster 127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003 --clients 32 --seconds 20
+cargo run --release --bin raftkv-bench -- --cluster $RAFTKV_CLUSTER --clients 32 --seconds 20
 ```
 
-On Windows, `scripts\failover-demo.ps1` does the whole thing for you: it starts a cluster,
-runs the benchmark, force-kills the leader at t=8s, then restarts it.
-
-### With Docker Compose
+Run the deterministic simulator, or replay a single seed step by step:
 
 ```sh
-docker compose up -d --build        # 3 nodes, on host ports 7001-7003
-docker compose run --rm cli status
-docker compose run --rm cli put color blue
-docker compose run --rm bench       # 30-second benchmark
-docker compose kill n2              # force-kill a node; `docker compose start n2` brings it back
+cargo run --release --bin raftkv-sim -- --seeds 10000
+cargo run --release --bin raftkv-sim -- --seed 7 --verbose
+cargo run --release --bin raftkv-sim -- --seed 1 --bug-stale-reads --verbose   # watch a planted bug get caught
 ```
 
-The Compose files have not been run yet (Docker wasn't available while they were written).
+On Windows, `scripts/failover-demo.ps1` runs the failover demo above, and `scripts/benchmark.ps1`
+reproduces the benchmark table (pass `-Etcd path\to\etcd.exe` to include etcd).
 
-### Single node
+A `Dockerfile` and a 3-node `docker-compose.yml` are included (`docker compose up -d --build`); these
+have not yet been tested.
 
-The Phase 1 single-node store is still there too:
+## Server options
 
-```sh
-cargo run --release --bin raftkv-single -- --addr 127.0.0.1:7000 --data data/single
-cargo run --release --bin raftkv-cli -- --addr 127.0.0.1:7000 put color blue
+| Flag | Meaning | Default |
+|---|---|---|
+| `--id N` | This node's id | required |
+| `--peers 1=HOST:PORT,...` | Every node in the cluster, including this one | required |
+| `--listen HOST:PORT` | Address to bind | this node's address in `--peers` |
+| `--data DIR` | Where the Raft log and snapshots are stored | `data/n<id>` |
+| `--snapshot-every N` | Snapshot and compact after N applied entries | 10,000 |
+
+## Client protocol
+
+Newline-delimited JSON over TCP; each request line gets one response line. Cluster clients include
+a client id and sequence number so that retries are applied at most once:
+
+```text
+-> {"client":8812,"seq":0,"req":{"Put":{"key":"color","value":"blue"}}}
+<- {"NotLeader":{"leader":"127.0.0.1:7002"}}
+-> {"client":8812,"seq":0,"req":{"Put":{"key":"color","value":"blue"}}}
+<- {"Value":null}
 ```
 
-## Running the tests
-
-```sh
-cargo test
-```
-
-This includes:
-
-- **Phase 1 crash test:** eight clients write to the server while it is force-killed
-  five times in a row, and every acknowledged write must survive each restart.
-- **Phase 2 election test:** 10,000 seeded simulations of clusters on a lossy,
-  partitioned network. No term may ever have two leaders, and once the network
-  heals, every node must follow a single leader.
-- **Phase 3 replication test:** 10,000 seeded simulations with commands flowing
-  through a lossy network. Every apply on every node is checked: two nodes may never
-  apply different commands at the same log index, and once the network heals, every
-  node must hold an identical key-value map.
-- **Phase 4 linearizability test:** 10,000 seeded simulations where clients send
-  requests over a faulty network while nodes crash and restart. Every answer the
-  clients got is checked by a linearizability checker: the whole history must be
-  explainable by a single copy of the data. Deliberately broken versions of the store
-  are caught, and failing seeds replay exactly.
-- **Phase 5 failover test:** three real server processes under load from 16 clients.
-  The leader is force-killed mid-load; writes must resume within 2 seconds (they
-  resume in about 0.43s), every acknowledged write must read back correctly, and the
-  killed node must catch up after it restarts.
-- **Phase 6 snapshot tests:** 10,000 seeded simulations with nodes snapshotting every
-  1 to 50 entries under the full fault mix, plus a planted snapshot bug that must be
-  caught. With real processes: a cluster takes 20,000 writes and its log files must stay
-  small, and a node that missed all of it must catch up by snapshot (it takes under a second).
-
-## The simulator
-
-Raft is tested in a deterministic simulator. One seed number decides everything:
-cluster size, message loss, delays, duplicates, network partitions, node crashes and
-what the clients do. The same seed always replays the exact same run, so any failure
-can be reproduced. At the end of each run, a linearizability checker examines every
-answer the clients received.
-
-```sh
-cargo run --release --bin raftkv-sim -- --seeds 10000          # run many seeds
-cargo run --release --bin raftkv-sim -- --seed 7 --verbose     # replay one, step by step
-```
-
-The same `raft.rs` code runs in the simulator and in the real server.
+`Put` and `Delete` return the previous value, and `Get` returns the current value. `Status` reports a
+node's role, term, leader, commit index and snapshot index.
 
 ## Project layout
 
 ```
 src/
-  kv.rs                 the state machine: a map of keys to values, with exactly-once requests
-  wal.rs                write-ahead log: checksummed, fsynced, recovers from torn writes
-  protocol.rs           client protocol: one JSON request/response per line over TCP
-  client.rs             clients: one server, or a whole cluster (finds the leader, retries safely)
-  raft.rs               the Raft node: elections, replication, commit, snapshots (pure logic, no I/O)
-  storage.rs            Raft's durable state and snapshots: on disk (via the WAL), or in memory for tests
-  linearizability.rs    checks that a history of client operations is linearizable
-  sim.rs                deterministic simulator: faulty network, crashes, clients, checks
+  raft.rs               Raft: elections, replication, commit, snapshots (pure state machine)
+  storage.rs            Disk trait; file-backed and in-memory implementations
+  wal.rs                Checksummed write-ahead log with torn-write recovery and atomic rewrite
+  kv.rs                 Key-value state machine with per-client deduplication
+  linearizability.rs    Linearizability checker (Wing-Gong search with memoization)
+  sim.rs                Deterministic cluster simulator with fault injection
+  client.rs             Single-node and cluster clients
+  protocol.rs           Wire types
   bin/
-    raftkv-server.rs    a cluster node: tokio + TCP around raft.rs
-    raftkv-cli.rs       command-line client
-    raftkv-bench.rs     load generator (raftkv or etcd) with per-second stats and failover stall time
-    raftkv-sim.rs       run or replay simulated clusters
-    raftkv-single.rs    the Phase 1 single-node server
-tests/
-  phase1_crash_recovery.rs
-  phase2_election.rs
-  phase3_replication.rs
-  phase4_linearizability.rs
-  phase5_failover.rs
-  phase6_snapshots.rs
-scripts/
-  failover-demo.ps1     kill the leader mid-benchmark and watch it recover
-  benchmark.ps1         benchmark raftkv (and optionally etcd) and print a table
-docs/
-  phase-1.md ... phase-6.md
-Dockerfile, docker-compose.yml
+    raftkv-server.rs    Cluster node (tokio + TCP)
+    raftkv-cli.rs       Command-line client
+    raftkv-bench.rs     Load generator (raftkv or etcd)
+    raftkv-sim.rs       Simulator runner and seed replay
+    raftkv-single.rs    Single-node server (no replication)
+tests/                  Integration tests (simulated and multi-process)
+scripts/                Failover demo and benchmark scripts
+docs/                   Design notes and test results for each stage of development
 ```
 
-## Client protocol
+## Design notes
 
-Newline-delimited JSON over TCP. Each request line gets exactly one response line.
+[`docs/`](docs/) documents how the system was built, one stage at a time. Each note covers what was
+added, how it was tested, and what went wrong along the way:
 
-```text
--> {"Put":{"key":"color","value":"blue"}}
-<- {"Value":null}
--> {"Get":{"key":"color"}}
-<- {"Value":"blue"}
-```
+1. [Single-node store and write-ahead log](docs/phase-1.md)
+2. [Leader election and the deterministic simulator](docs/phase-2.md)
+3. [Log replication and commit](docs/phase-3.md)
+4. [Linearizability checking and fault injection](docs/phase-4.md)
+5. [Networked cluster and failover](docs/phase-5.md)
+6. [Snapshots, compaction and benchmarks](docs/phase-6.md)
 
-`Put` and `Delete` return the previous value; `Get` returns the current value
-(`null` if the key doesn't exist).
+## Limitations and future work
 
-Cluster clients wrap requests with a client id and request number, so a request
-retried after a leader change runs at most once. A node that isn't the leader
-says where the leader is:
-
-```text
--> {"client":8812,"seq":0,"req":{"Put":{"key":"color","value":"blue"}}}
-<- {"NotLeader":{"leader":"127.0.0.1:7002"}}
-```
+- **Reads go through the log.** ReadIndex or leader leases would make linearizable reads about as cheap
+  as etcd's (see benchmarks).
+- **Fixed membership.** Cluster membership changes (joint consensus or single-server changes) are not
+  implemented.
+- **No pre-vote.** A node that rejoins after a partition can force an unnecessary election.
+- **Single Raft group.** Sharding the keyspace across multiple Raft groups would scale writes.
+- **Snapshots are sent in one message**, and the state machine is serialized as JSON. That suits small
+  datasets; large ones would need chunked transfer and a compact binary format.
+- **Client sessions are never expired**, so the deduplication table grows with the number of distinct clients.
