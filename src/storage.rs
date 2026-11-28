@@ -362,7 +362,7 @@ mod tests {
 
     fn entry(index: u64, term: u64) -> Entry {
         let cmd = Command::Put { key: "k".into(), value: format!("{index}-{term}") };
-        Entry { index, term, payload: Payload::Cmd { client: 1, seq: index, cmd } }
+        Entry { index, term, payload: Payload::Cmd { client: 1, seq: index, cmd, time: 0 } }
     }
 
     #[test]

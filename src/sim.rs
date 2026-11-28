@@ -68,8 +68,17 @@ pub struct SimConfig {
     pub clients: usize,
     /// Number of distinct keys the clients use. Fewer keys, more conflicts.
     pub keys: usize,
-    /// A client gives up waiting for an answer after this many ticks.
+    /// A client re-sends a request it got no answer to after this many ticks.
     pub client_timeout: u64,
+    /// A client stops retrying a request after this many ticks and moves on to
+    /// its next one, as real clients do. The request's outcome stays unknown.
+    pub client_give_up: u64,
+    /// Client sessions expire after this many milliseconds unused (a tick is
+    /// 10 ms of leader clock). Must be well above `client_give_up`.
+    pub session_ttl: Option<u64>,
+    /// Chance that a client pauses for a long time (longer than a session
+    /// lives) after an operation.
+    pub long_pause_rate: f64,
     /// Nodes snapshot and compact their logs every this many applied entries.
     pub snapshot_every: u64,
     /// Print what happens, tick by tick.
@@ -102,6 +111,9 @@ impl SimConfig {
             snapshot_every: [u64::MAX, 5, 20, 100][rng.gen_range(0..4)],
             verbose: false,
             bugs: Bugs::default(),
+            client_give_up: 1000,
+            session_ttl: [None, Some(15_000)][rng.gen_range(0..2)],
+            long_pause_rate: rng.gen_range(0.0..0.03),
         }
     }
 }
@@ -137,6 +149,8 @@ pub struct SimReport {
     pub snapshots_installed: u64,
     /// Snapshot messages leaders sent (each one carries the whole map).
     pub snapshots_sent: u64,
+    /// Client sessions that expired (on the most advanced node).
+    pub sessions_expired: u64,
     /// `Some(true)` linearizable, `Some(false)` not, `None` checker out of budget.
     pub linearizable: Option<bool>,
     pub messages_delivered: u64,
@@ -167,6 +181,7 @@ impl SimReport {
             mid_step_crashes: 0,
             snapshots_installed: 0,
             snapshots_sent: 0,
+            sessions_expired: 0,
             linearizable: None,
             messages_delivered: 0,
             trace_hash: 0,
@@ -193,7 +208,8 @@ enum Reply {
 #[derive(Clone, Debug)]
 enum ClientState {
     Idle { until: u64 },
-    Waiting { req: u64, op: usize, deadline: u64 },
+    /// `since`: when the operation started (for giving up on it).
+    Waiting { req: u64, op: usize, deadline: u64, since: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +281,7 @@ impl Sim {
                 let mut c = Config::new(id, ids.clone(), rng.gen());
                 c.bugs = cfg.bugs.clone();
                 c.snapshot_every = cfg.snapshot_every;
+                c.session_ttl = cfg.session_ttl;
                 c
             })
             .collect();
@@ -344,6 +361,7 @@ impl Sim {
             mid_step_crashes: self.mid_step_crashes,
             snapshots_installed: self.snapshots_installed,
             snapshots_sent: self.snapshots_sent,
+            sessions_expired: self.nodes.iter().map(|n| n.kv().expired_sessions()).max().unwrap_or(0),
             linearizable,
             messages_delivered: self.delivered,
             trace_hash: self.trace_hash,
@@ -505,7 +523,8 @@ impl Sim {
                 return self.respond(client, req, id, Reply::Done(value));
             }
         }
-        match self.nodes[i].propose(client, req, cmd) {
+        // The leader stamps the command with its clock: 10 ms per tick.
+        match self.nodes[i].propose_at(client, req, cmd, self.now * 10) {
             Some((index, term)) => {
                 self.proposals += 1;
                 self.pending[i].insert(index, (term, client, req));
@@ -534,11 +553,22 @@ impl Sim {
         let quiet = self.now + QUIET_TICKS >= self.cfg.chaos_ticks + self.cfg.calm_ticks;
         match self.clients[c].state {
             ClientState::Idle { until } if until <= self.now && !quiet => self.client_start(c),
-            ClientState::Waiting { deadline, req, .. } if deadline <= self.now => {
+            ClientState::Waiting { deadline, req, since, .. } if deadline <= self.now => {
+                let id = self.clients[c].id;
+                if self.now - since >= self.cfg.client_give_up {
+                    // Waited too long: give up and move on, like a real client.
+                    // The operation may or may not have happened; the history
+                    // keeps it open-ended, and the next request gets a new number.
+                    self.log(|| format!("client {id} gives up on request {req}"));
+                    let client = &mut self.clients[c];
+                    client.cmd = None;
+                    client.sent_once = false;
+                    client.state = ClientState::Idle { until: self.now };
+                    return;
+                }
                 // No answer in time, or told to wait. Send the same request again
                 // (same number) to another node. If an earlier copy already ran,
                 // the store recognises the number and won't run it twice.
-                let id = self.clients[c].id;
                 self.log(|| format!("client {id} retries request {req}"));
                 self.client_resend(c);
             }
@@ -566,25 +596,25 @@ impl Sim {
         let req = client.next_req;
         client.next_req += 1;
         client.cmd = Some(cmd);
-        client.state = ClientState::Waiting { req, op, deadline: 0 };
+        client.state = ClientState::Waiting { req, op, deadline: 0, since: self.now };
         self.client_resend(c);
     }
 
     /// Send (or re-send) the operation this client is waiting on.
     fn client_resend(&mut self, c: usize) {
-        let ClientState::Waiting { req, op, .. } = self.clients[c].state else { return };
+        let ClientState::Waiting { req, op, since, .. } = self.clients[c].state else { return };
         if self.clients[c].sent_once {
             self.retries += 1;
         }
         let client = &mut self.clients[c];
         client.sent_once = true;
-        client.state = ClientState::Waiting { req, op, deadline: self.now + self.cfg.client_timeout };
+        client.state = ClientState::Waiting { req, op, deadline: self.now + self.cfg.client_timeout, since };
         let (id, node, cmd) = (client.id, client.target, client.cmd.clone().expect("a command"));
         self.send(NetMsg::Request { client: id, req, node, cmd });
     }
 
     fn handle_response(&mut self, c: usize, req: u64, from: NodeId, reply: Reply) {
-        let ClientState::Waiting { req: waiting, op, .. } = self.clients[c].state else { return };
+        let ClientState::Waiting { req: waiting, op, since, .. } = self.clients[c].state else { return };
         if waiting != req {
             return; // A late answer to an operation that's already finished.
         }
@@ -593,7 +623,12 @@ impl Sim {
                 self.events += 1;
                 self.history[op].ret = Some(self.events);
                 self.history[op].output = output;
-                let pause = self.rng.gen_range(0..=5);
+                let pause = if self.rng.gen_bool(self.cfg.long_pause_rate) {
+                    // Long enough for the client's session to expire.
+                    self.cfg.session_ttl.map_or(0, |ttl| ttl / 10) + self.rng.gen_range(50..=200)
+                } else {
+                    self.rng.gen_range(0..=5)
+                };
                 let client = &mut self.clients[c];
                 client.target = from;
                 client.cmd = None;
@@ -611,7 +646,7 @@ impl Sim {
                     }
                     None => {
                         self.clients[c].target = self.rng.gen_range(1..=self.cfg.nodes as NodeId);
-                        self.clients[c].state = ClientState::Waiting { req, op, deadline: self.now + 5 };
+                        self.clients[c].state = ClientState::Waiting { req, op, deadline: self.now + 5, since };
                     }
                 }
             }

@@ -105,8 +105,14 @@ impl ClusterClient {
 
     /// Run a get, put or delete on the cluster. Retries the same numbered
     /// request until a leader answers or `timeout` passes, so it runs at most once.
+    ///
+    /// Either way the next call gets the next number. (Reusing a number after a
+    /// timeout would be wrong: if the timed-out request did run, the cluster
+    /// would take the next request for a retry of it, answer with the old
+    /// result and never run the new one.)
     pub fn call(&mut self, req: Request) -> io::Result<Response> {
         let call = Call { client: self.id, seq: self.seq, req };
+        self.seq += 1;
         let deadline = Instant::now() + self.timeout;
         let mut last_err = String::from("no node answered");
         while Instant::now() < deadline {
@@ -125,10 +131,7 @@ impl ClusterClient {
                     last_err = e;
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                Ok(resp) => {
-                    self.seq += 1;
-                    return Ok(resp);
-                }
+                Ok(resp) => return Ok(resp),
                 Err(e) => {
                     // Node down, connection dropped, or no answer in time.
                     last_err = format!("{}: {e}", self.target);

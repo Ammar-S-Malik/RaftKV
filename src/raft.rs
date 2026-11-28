@@ -32,8 +32,16 @@ pub enum Payload {
     /// commits everything before it, from earlier terms.
     Noop,
     /// A client's command. client and seq identify the request so a repeat
-    /// of it is answered without running it twice.
-    Cmd { client: u64, seq: u64, cmd: Command },
+    /// of it is answered without running it twice. `time` is the leader's
+    /// clock when it accepted the command (ms; 0 if none), used to expire
+    /// unused client sessions the same way on every node.
+    Cmd {
+        client: u64,
+        seq: u64,
+        cmd: Command,
+        #[serde(default)]
+        time: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +144,10 @@ pub struct Config {
     /// Take a snapshot (and drop the log entries it covers) once this many
     /// entries have been applied since the last one. `u64::MAX`: never.
     pub snapshot_every: u64,
+    /// Forget a client's session (what stops its retries running twice) once
+    /// it has gone unused this long, in the leader-clock milliseconds that
+    /// `propose_at` writes into the log. `None`: never.
+    pub session_ttl: Option<u64>,
     pub bugs: Bugs,
 }
 
@@ -150,6 +162,7 @@ impl Config {
             heartbeat_interval: 5,
             seed,
             snapshot_every: 10_000,
+            session_ttl: Some(60 * 60 * 1000),
             bugs: Bugs::default(),
         }
     }
@@ -209,11 +222,12 @@ impl RaftNode {
     pub fn new(cfg: Config, mut disk: Box<dyn Disk + Send>) -> Self {
         let (hs, snapshot, log) = disk.load();
         let snapshot = snapshot.unwrap_or_default();
-        let kv = if snapshot.data.is_empty() {
+        let mut kv = if snapshot.data.is_empty() {
             KvStore::new()
         } else {
-            serde_json::from_str(&snapshot.data).expect("snapshot on disk is valid")
+            serde_json::from_str::<KvStore>(&snapshot.data).expect("snapshot on disk is valid")
         };
+        kv.prepare(cfg.session_ttl);
         let peers = cfg.nodes.iter().copied().filter(|&n| n != cfg.id).collect();
         let rng = ChaCha8Rng::seed_from_u64(cfg.seed);
         let durable = log.last().map_or(snapshot.last_index, |e| e.index);
@@ -330,10 +344,16 @@ impl RaftNode {
     /// that entry is committed and shows up in `take_applied()`.
     /// `client` and `seq` identify the request (see `KvStore::apply_once`).
     pub fn propose(&mut self, client: u64, seq: u64, cmd: Command) -> Option<(Index, Term)> {
+        self.propose_at(client, seq, cmd, 0)
+    }
+
+    /// `propose`, stamping the entry with the caller's clock (ms), which is
+    /// what client sessions expire by.
+    pub fn propose_at(&mut self, client: u64, seq: u64, cmd: Command, time: u64) -> Option<(Index, Term)> {
         if self.role != Role::Leader {
             return None;
         }
-        let index = self.append_own(Payload::Cmd { client, seq, cmd });
+        let index = self.append_own(Payload::Cmd { client, seq, cmd, time });
         Some((index, self.hs.term))
     }
 
@@ -711,6 +731,7 @@ impl RaftNode {
         }
         if !self.cfg.bugs.ignore_snapshot_data {
             self.kv = serde_json::from_str(&snapshot.data).expect("leader sent a valid snapshot");
+            self.kv.prepare(self.cfg.session_ttl);
         }
         self.commit_index = index;
         self.last_applied = index;
@@ -743,7 +764,7 @@ impl RaftNode {
             let index = self.last_applied + 1;
             let Some(entry) = self.entry(index).cloned() else { break };
             let result = match &entry.payload {
-                Payload::Cmd { client, seq, cmd } => self.kv.apply_once(*client, *seq, cmd),
+                Payload::Cmd { client, seq, cmd, time } => self.kv.apply_at(*client, *seq, *time, cmd),
                 Payload::Noop => None,
             };
             self.last_applied = index;
@@ -809,7 +830,7 @@ mod tests {
         n.propose(9, 0, put("a", "1")).unwrap();
         n.take_messages(); // fsync: only now is the leader's own copy durable
         let applied = n.take_applied();
-        assert_eq!(applied.last().unwrap().payload, Payload::Cmd { client: 9, seq: 0, cmd: put("a", "1") });
+        assert_eq!(applied.last().unwrap().payload, Payload::Cmd { client: 9, seq: 0, cmd: put("a", "1"), time: 0 });
         assert_eq!(n.kv().get("a").map(String::as_str), Some("1"));
     }
 
@@ -885,7 +906,11 @@ mod tests {
     #[test]
     fn conflicting_uncommitted_entries_are_replaced() {
         let mut n = node(2, 3);
-        let e = |index, term, v: &str| Entry { index, term, payload: Payload::Cmd { client: 9, seq: index, cmd: put("k", v) } };
+        let e = |index, term, v: &str| Entry {
+            index,
+            term,
+            payload: Payload::Cmd { client: 9, seq: index, cmd: put("k", v), time: 0 },
+        };
         let ae = |term, prev_log_index, prev_log_term, entries, leader_commit| Envelope {
             from: 1,
             to: 2,

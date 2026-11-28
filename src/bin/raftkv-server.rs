@@ -25,6 +25,12 @@
 //! The driver handles a batch of events, fsyncs once for the whole batch, then
 //! sends messages and answers clients. One fsync is shared by every request in
 //! the batch (group commit, as in Phase 1).
+//!
+//! Nothing grows without bound: peer messages and client requests wait in two
+//! bounded queues (a full queue makes the sender wait, which slows the TCP
+//! connection behind it), peer messages are handled first so heartbeats never
+//! queue behind a crowd of clients, there's a cap on open client connections,
+//! and a request line has a maximum length.
 
 use raftkv::protocol::{Call, Request, Response, Status};
 use raftkv::raft::{Config, Envelope, Index, NodeId, RaftNode, Role, Term};
@@ -34,13 +40,26 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
 /// One tick of the Raft clock. Elections after 150-300 ms of silence,
 /// heartbeats every 50 ms (see `Config::new`).
 const TICK: Duration = Duration::from_millis(10);
+
+/// Peer messages waiting for the driver.
+const PEER_QUEUE: usize = 16_384;
+/// Client requests waiting for the driver.
+const CLIENT_QUEUE: usize = 4_096;
+/// Most events the driver takes from each queue per batch.
+const MAX_BATCH: usize = 4_096;
+/// Most client connections open at once (peers don't count).
+const MAX_CLIENTS: usize = 4_096;
+/// Longest request line a client may send.
+const MAX_CLIENT_LINE: usize = 1 << 20;
+/// Longest line a peer may send. A snapshot is one line holding the whole map.
+const MAX_PEER_LINE: usize = 1 << 30;
 
 /// The first line a peer sends on a new connection.
 #[derive(Serialize, Deserialize)]
@@ -134,10 +153,17 @@ fn parse_args() -> Args {
     Args { id, peers, listen, data, snapshot_every, request_timeout, cluster_token }
 }
 
-/// Everything the driver reacts to.
-enum Event {
-    Raft(Envelope),
-    Client { call: Call, reply: oneshot::Sender<Response> },
+/// A client request on its way to the driver, with where to send the answer.
+struct ClientRequest {
+    call: Call,
+    reply: oneshot::Sender<Response>,
+}
+
+/// The two ways into the driver.
+#[derive(Clone)]
+struct Inbox {
+    peers: mpsc::Sender<Envelope>,
+    clients: mpsc::Sender<ClientRequest>,
 }
 
 fn log(id: NodeId, msg: impl std::fmt::Display) {
@@ -164,7 +190,9 @@ async fn main() -> std::io::Result<()> {
         ),
     );
 
-    let (events_tx, events_rx) = mpsc::unbounded_channel::<Event>();
+    let (peers_tx, peers_rx) = mpsc::channel::<Envelope>(PEER_QUEUE);
+    let (clients_tx, clients_rx) = mpsc::channel::<ClientRequest>(CLIENT_QUEUE);
+    let inbox = Inbox { peers: peers_tx, clients: clients_tx };
 
     // One sender task per peer.
     let mut outboxes = BTreeMap::new();
@@ -184,16 +212,17 @@ async fn main() -> std::io::Result<()> {
         members: args.peers.keys().copied().collect(),
         token: args.cluster_token.clone(),
     });
-    tokio::spawn(accept_loop(listener, events_tx, check));
+    tokio::spawn(accept_loop(listener, inbox, check));
 
-    driver(node, events_rx, outboxes, args.peers, args.request_timeout).await;
+    driver(node, peers_rx, clients_rx, outboxes, args.peers, args.request_timeout).await;
     Ok(())
 }
 
 /// The one task that owns the Raft node.
 async fn driver(
     mut node: RaftNode,
-    mut events: mpsc::UnboundedReceiver<Event>,
+    mut peer_msgs: mpsc::Receiver<Envelope>,
+    mut requests: mpsc::Receiver<ClientRequest>,
     outboxes: BTreeMap<NodeId, mpsc::Sender<Envelope>>,
     addrs: BTreeMap<NodeId, String>,
     request_timeout: Duration,
@@ -208,39 +237,47 @@ async fn driver(
     let mut last_role = (node.role(), node.term());
 
     loop {
-        // 1. Wait for something to happen, then grab everything else that's queued.
-        let mut batch = Vec::new();
+        // 1. Wait for something to happen, then grab everything else that's
+        //    queued, peer messages first.
+        let (mut msgs, mut reqs) = (Vec::new(), Vec::new());
         tokio::select! {
+            biased;
             _ = ticker.tick() => node.tick(),
-            ev = events.recv() => match ev {
-                Some(ev) => batch.push(ev),
+            env = peer_msgs.recv() => match env {
+                Some(env) => msgs.push(env),
+                None => return,
+            },
+            req = requests.recv() => match req {
+                Some(req) => reqs.push(req),
                 None => return,
             },
         }
-        while batch.len() < 4096 {
-            match events.try_recv() {
-                Ok(ev) => batch.push(ev),
-                Err(_) => break,
-            }
+        while msgs.len() < MAX_BATCH {
+            let Ok(env) = peer_msgs.try_recv() else { break };
+            msgs.push(env);
+        }
+        while reqs.len() < MAX_BATCH {
+            let Ok(req) = requests.try_recv() else { break };
+            reqs.push(req);
         }
 
         // 2. Feed the batch to the Raft node.
-        for ev in batch {
-            match ev {
-                Event::Raft(env) => node.step(env),
-                Event::Client { call, reply } => match call.req.into_command() {
-                    None => {
-                        let _ = reply.send(Response::Status(status(&node)));
+        for env in msgs {
+            node.step(env);
+        }
+        for ClientRequest { call, reply } in reqs {
+            match call.req.into_command() {
+                None => {
+                    let _ = reply.send(Response::Status(status(&node)));
+                }
+                Some(cmd) => match node.propose_at(call.client, call.seq, cmd, now_ms()) {
+                    Some((index, term)) => {
+                        waiting.insert(index, (term, Instant::now() + request_timeout, reply));
                     }
-                    Some(cmd) => match node.propose(call.client, call.seq, cmd) {
-                        Some((index, term)) => {
-                            waiting.insert(index, (term, Instant::now() + request_timeout, reply));
-                        }
-                        None => {
-                            let leader = node.leader().filter(|&l| l != id).and_then(|l| addrs.get(&l).cloned());
-                            let _ = reply.send(Response::NotLeader { leader });
-                        }
-                    },
+                    None => {
+                        let leader = node.leader().filter(|&l| l != id).and_then(|l| addrs.get(&l).cloned());
+                        let _ = reply.send(Response::NotLeader { leader });
+                    }
                 },
             }
         }
@@ -311,6 +348,11 @@ async fn driver(
     }
 }
 
+/// This node's clock in milliseconds, stamped on commands it accepts as leader.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 fn status(node: &RaftNode) -> Status {
     Status {
         id: node.id(),
@@ -359,20 +401,39 @@ async fn peer_sender(me: NodeId, token: Option<String>, addr: String, mut rx: mp
     }
 }
 
-async fn accept_loop(listener: TcpListener, events: mpsc::UnboundedSender<Event>, check: Arc<PeerCheck>) {
+async fn accept_loop(listener: TcpListener, inbox: Inbox, check: Arc<PeerCheck>) {
     let mut next_conn: u64 = 0;
+    let client_slots = Arc::new(Semaphore::new(MAX_CLIENTS));
     loop {
         let Ok((sock, _)) = listener.accept().await else { continue };
         let _ = sock.set_nodelay(true);
         next_conn += 1;
-        tokio::spawn(handle_connection(sock, events.clone(), next_conn, check.clone()));
+        tokio::spawn(handle_connection(sock, inbox.clone(), next_conn, check.clone(), client_slots.clone()));
     }
 }
 
-async fn handle_connection(sock: TcpStream, events: mpsc::UnboundedSender<Event>, conn: u64, check: Arc<PeerCheck>) {
+/// Read one line of at most `max` bytes (without its line ending). `Ok(None)`
+/// at the end of the stream; an error if the line is longer than `max`.
+async fn read_line<R: AsyncBufRead + Unpin>(r: &mut R, max: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    if (&mut *r).take(max as u64 + 1).read_until(b'\n', &mut buf).await? == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    } else if buf.len() > max {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+    }
+    String::from_utf8(buf).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+async fn handle_connection(sock: TcpStream, inbox: Inbox, conn: u64, check: Arc<PeerCheck>, client_slots: Arc<Semaphore>) {
     let (r, mut w) = sock.into_split();
-    let mut lines = BufReader::new(r).lines();
-    let Ok(Some(first)) = lines.next_line().await else { return };
+    let mut r = BufReader::new(r);
+    let Ok(Some(first)) = read_line(&mut r, MAX_CLIENT_LINE).await else { return };
 
     // A peer introduces itself; after that it only sends Raft messages, all
     // from itself and all to us. Anything else ends the connection.
@@ -381,7 +442,7 @@ async fn handle_connection(sock: TcpStream, events: mpsc::UnboundedSender<Event>
             log(check.id, format!("refused a peer connection: {why}"));
             return;
         }
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Ok(Some(line)) = read_line(&mut r, MAX_PEER_LINE).await {
             let Ok(env) = serde_json::from_str::<Envelope>(&line) else { return };
             if env.from != hello.peer || env.to != check.id {
                 log(
@@ -393,15 +454,21 @@ async fn handle_connection(sock: TcpStream, events: mpsc::UnboundedSender<Event>
                 );
                 return;
             }
-            if events.send(Event::Raft(env)).is_err() {
+            if inbox.peers.send(env).await.is_err() {
                 return;
             }
         }
         return;
     }
 
-    // A client. Plain requests (no number) get one made up per connection, so
-    // they still run at most once each, but can't be safely retried elsewhere.
+    // A client, if there's room for one more.
+    let Ok(_slot) = client_slots.try_acquire_owned() else {
+        let out = serde_json::to_string(&Response::Error("too many client connections".into())).unwrap() + "\n";
+        let _ = w.write_all(out.as_bytes()).await;
+        return;
+    };
+    // Plain requests (no number) get one made up per connection, so they
+    // still run at most once each, but can't be safely retried elsewhere.
     let anon_client = (1u64 << 62) | conn;
     let mut anon_seq = 0u64;
     let mut line = Some(first);
@@ -417,7 +484,7 @@ async fn handle_connection(sock: TcpStream, events: mpsc::UnboundedSender<Event>
             None => Response::Error("bad request".into()),
             Some(call) => {
                 let (tx, rx) = oneshot::channel();
-                if events.send(Event::Client { call, reply: tx }).is_err() {
+                if inbox.clients.send(ClientRequest { call, reply: tx }).await.is_err() {
                     return;
                 }
                 rx.await.unwrap_or_else(|_| Response::Error("node shutting down".into()))
@@ -427,7 +494,14 @@ async fn handle_connection(sock: TcpStream, events: mpsc::UnboundedSender<Event>
         if w.write_all(out.as_bytes()).await.is_err() {
             return;
         }
-        line = lines.next_line().await.ok().flatten();
+        line = match read_line(&mut r, MAX_CLIENT_LINE).await {
+            Ok(line) => line,
+            Err(e) => {
+                let out = serde_json::to_string(&Response::Error(format!("bad request: {e}"))).unwrap() + "\n";
+                let _ = w.write_all(out.as_bytes()).await;
+                return;
+            }
+        };
     }
 }
 

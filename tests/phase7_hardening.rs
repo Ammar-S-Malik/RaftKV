@@ -9,10 +9,14 @@
 //!   acknowledged write.
 //! - Peer connections are checked: only cluster members, only messages from
 //!   the member that connected, and (with `--cluster-token`) only with the token.
+//! - Client sessions expire by the leader clock written into the log. In the
+//!   simulator that must stay safe, and a lifetime too short to be safe must
+//!   be caught.
 
 use raftkv::client::{Client, ClusterClient};
 use raftkv::protocol::{Call, Request, Response};
 use raftkv::raft::{Envelope, Message};
+use raftkv::sim::{run_seeds, SimConfig};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -277,4 +281,99 @@ fn peer_connections_are_checked() {
         assert!(now < 1000, "{what}: the forged vote request got through (term {now})");
     }
     eprintln!("leader stayed in term {} (was {before}) through every forged connection", term());
+}
+
+/// Sessions expire in about half the seeds; every check must still pass.
+#[test]
+fn session_expiry_keeps_every_check_passing() {
+    let reports = run_seeds(0..5000, SimConfig::random);
+    let failures: Vec<_> = reports.iter().filter(|r| !r.passed()).collect();
+    for f in failures.iter().take(5) {
+        eprintln!("seed {} FAILED: {:?}", f.seed, f.violations);
+    }
+    let expired: u64 = reports.iter().map(|r| r.sessions_expired).sum();
+    eprintln!("5000 seeds, {} failed, {expired} sessions expired", failures.len());
+    assert!(failures.is_empty());
+    assert!(expired > 100, "sessions should expire in these runs");
+}
+
+/// Expiry is only safe if a session outlives every retry of its last request.
+/// Make sessions expire in half a second, while clients keep retrying for ten:
+/// a retry of a request that already ran is then taken for a new request and
+/// runs twice, and the checks must notice.
+#[test]
+fn checker_catches_sessions_that_expire_too_soon() {
+    let reports = run_seeds(0..1000, |seed| {
+        let mut c = SimConfig::random(seed);
+        c.session_ttl = Some(500);
+        c
+    });
+    let caught = reports.iter().filter(|r| !r.passed()).count();
+    eprintln!("too-short session lifetime caught in {caught} of 1000 seeds");
+    assert!(caught > 0);
+}
+
+/// After a request times out, the next one must get a new number. Reusing the
+/// number would make the cluster treat the new request as a retry of the old
+/// one: if the old one ran, the new one would silently never run.
+#[test]
+fn cluster_client_moves_to_a_new_number_after_a_timeout() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let seen: Arc<Mutex<Vec<(u64, Request)>>> = Arc::default();
+    let log = seen.clone();
+    // A fake node: it never knows a leader for the first request, and answers
+    // everything else.
+    thread::spawn(move || {
+        for sock in listener.incoming() {
+            let Ok(sock) = sock else { continue };
+            let log = log.clone();
+            thread::spawn(move || {
+                let mut w = sock.try_clone().unwrap();
+                for line in std::io::BufRead::lines(std::io::BufReader::new(sock)) {
+                    let Ok(line) = line else { return };
+                    let call: Call = serde_json::from_str(&line).unwrap();
+                    log.lock().unwrap().push((call.seq, call.req.clone()));
+                    let resp = if call.req == (Request::Put { key: "a".into(), value: "1".into() }) {
+                        Response::NotLeader { leader: None }
+                    } else {
+                        Response::Value(None)
+                    };
+                    let out = serde_json::to_string(&resp).unwrap() + "\n";
+                    if w.write_all(out.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let mut c = ClusterClient::new(vec![addr]);
+    c.timeout = Duration::from_millis(300);
+    assert!(c.put("a", "1").is_err(), "the first put should time out");
+    assert_eq!(c.put("b", "2").unwrap(), Response::Value(None));
+    let seen = seen.lock().unwrap();
+    let first = seen.iter().find(|(_, r)| matches!(r, Request::Put { key, .. } if key == "a")).unwrap().0;
+    let second = seen.iter().find(|(_, r)| matches!(r, Request::Put { key, .. } if key == "b")).unwrap().0;
+    assert!(second > first, "the put after a timeout reused number {second}");
+}
+
+/// A client can't make a node buffer an endless request line.
+#[test]
+fn oversized_request_lines_are_refused() {
+    let cluster = Cluster::start("big-line", &[]);
+    let leader = cluster.leader();
+    let mut sock = std::net::TcpStream::connect(&cluster.addrs[(leader - 1) as usize]).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut reader = std::io::BufReader::new(sock.try_clone().unwrap());
+    let mut answer = String::new();
+    // A normal request works.
+    sock.write_all(b"{\"Put\":{\"key\":\"k\",\"value\":\"v\"}}\n").unwrap();
+    std::io::BufRead::read_line(&mut reader, &mut answer).unwrap();
+    assert!(answer.contains("Value"), "got {answer}");
+    // A 2 MiB line (the limit is 1 MiB) gets an error and the connection closes.
+    let huge = format!("{{\"Put\":{{\"key\":\"k\",\"value\":\"{}\"}}}}\n", "x".repeat(2 << 20));
+    let _ = sock.write_all(huge.as_bytes()); // The node may hang up before we finish.
+    answer.clear();
+    std::io::BufRead::read_line(&mut reader, &mut answer).unwrap();
+    assert!(answer.contains("line too long"), "got {answer}");
 }

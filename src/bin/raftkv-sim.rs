@@ -107,6 +107,7 @@ fn main() {
     let unchecked = reports.iter().filter(|r| r.linearizable.is_none()).count();
     let snapshots: u64 = reports.iter().map(|r| r.snapshots_installed).sum();
     let snapshots_sent: u64 = reports.iter().map(|r| r.snapshots_sent).sum();
+    let expired: u64 = reports.iter().map(|r| r.sessions_expired).sum();
     println!(
         "{seeds} seeds in {:.1}s: {} passed, {} failed",
         t.elapsed().as_secs_f64(),
@@ -118,7 +119,7 @@ fn main() {
          {snapshots} snapshots installed ({snapshots_sent} sent)"
     );
     println!(
-        "  {ops} client operations checked for linearizability ({unknown} never answered), \
+        "  {ops} client operations checked for linearizability ({unknown} never answered), {expired} client sessions expired, \
          {unchecked} histories too large to check"
     );
     if unchecked > 0 {
