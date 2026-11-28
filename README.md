@@ -25,7 +25,7 @@ node replays that log into its own in-memory key-value map.
 | 3 | Log replication and commit | Every node applies the same commands in the same order, under message loss | Done |
 | 4 | Linearizability checker plus fault injection: partitions, crashes, restarts | Thousands of seeded runs with no violations, and any failing seed replays exactly | Done |
 | 5 | Real networked cluster with tokio and TCP, a CLI client, Docker Compose 3-node setup | You can kill the leader mid-benchmark and the cluster recovers | Done |
-| 6 | Snapshots and log compaction, then benchmarks against etcd on the same hardware | A throughput and latency table | Next |
+| 6 | Snapshots and log compaction, then benchmarks against etcd on the same hardware | A throughput and latency table | Done |
 | Stretch | Fast reads through leader leases, membership changes, sharding with multiple Raft groups | | |
 
 Each finished phase has a plain-English write-up in [`docs/`](docs/):
@@ -35,6 +35,27 @@ Each finished phase has a plain-English write-up in [`docs/`](docs/):
 - [Phase 3: Log replication and commit](docs/phase-3.md)
 - [Phase 4: Linearizability checker and fault injection](docs/phase-4.md)
 - [Phase 5: A real networked cluster](docs/phase-5.md)
+- [Phase 6: Snapshots, log compaction, and benchmarks against etcd](docs/phase-6.md)
+
+## Benchmarks
+
+A 3-node raftkv cluster and a 3-node etcd v3.7.4 cluster on the same machine (Intel Core
+i5-14400F, NVMe SSD, Windows 11), driven by the same benchmark tool: 1,000 keys, 100-byte
+values, median of three 10-second runs, zero errors. All reads are linearizable.
+
+| Workload | raftkv ops/s | raftkv p50 / p99 (ms) | etcd ops/s | etcd p50 / p99 (ms) |
+|---|---:|---:|---:|---:|
+| Writes, 1 client | 177 | 5.86 / 7.21 | 190 | 4.89 / 12.67 |
+| Writes, 16 clients | 968 | 16.86 / 22.25 | 793 | 19.80 / 38.02 |
+| Writes, 64 clients | 3,512 | 18.18 / 26.95 | 2,453 | 25.72 / 50.02 |
+| Reads, 64 clients | 3,532 | 18.03 / 36.43 | 6,793 | 8.22 / 31.64 |
+| 50/50 mix, 64 clients | 3,516 | 18.07 / 32.36 | 2,013 | 28.95 / 67.00 |
+
+raftkv is ahead on concurrent writes; etcd is about twice as fast on reads, because it
+answers linearizable reads without writing to its log (ReadIndex), while raftkv sends every
+read through the log. etcd was driven through its JSON HTTP gateway rather than gRPC. See
+[Phase 6](docs/phase-6.md) for the full method and caveats. To run it yourself:
+`scripts\benchmark.ps1 [-Etcd path\to\etcd.exe]`.
 
 ## Quick start
 
@@ -113,6 +134,10 @@ This includes:
   The leader is force-killed mid-load; writes must resume within 2 seconds (they
   resume in about 0.43s), every acknowledged write must read back correctly, and the
   killed node must catch up after it restarts.
+- **Phase 6 snapshot tests:** 10,000 seeded simulations with nodes snapshotting every
+  1 to 50 entries under the full fault mix, plus a planted snapshot bug that must be
+  caught. With real processes: a cluster takes 20,000 writes and its log files must stay
+  small, and a node that missed all of it must catch up by snapshot (it takes under a second).
 
 ## The simulator
 
@@ -137,14 +162,14 @@ src/
   wal.rs                write-ahead log: checksummed, fsynced, recovers from torn writes
   protocol.rs           client protocol: one JSON request/response per line over TCP
   client.rs             clients: one server, or a whole cluster (finds the leader, retries safely)
-  raft.rs               the Raft node: elections, log replication, commit (pure logic, no I/O)
-  storage.rs            Raft's durable state: on disk (via the WAL), or in memory for tests
+  raft.rs               the Raft node: elections, replication, commit, snapshots (pure logic, no I/O)
+  storage.rs            Raft's durable state and snapshots: on disk (via the WAL), or in memory for tests
   linearizability.rs    checks that a history of client operations is linearizable
   sim.rs                deterministic simulator: faulty network, crashes, clients, checks
   bin/
     raftkv-server.rs    a cluster node: tokio + TCP around raft.rs
     raftkv-cli.rs       command-line client
-    raftkv-bench.rs     load generator with per-second stats and failover stall time
+    raftkv-bench.rs     load generator (raftkv or etcd) with per-second stats and failover stall time
     raftkv-sim.rs       run or replay simulated clusters
     raftkv-single.rs    the Phase 1 single-node server
 tests/
@@ -153,10 +178,12 @@ tests/
   phase3_replication.rs
   phase4_linearizability.rs
   phase5_failover.rs
+  phase6_snapshots.rs
 scripts/
   failover-demo.ps1     kill the leader mid-benchmark and watch it recover
+  benchmark.ps1         benchmark raftkv (and optionally etcd) and print a table
 docs/
-  phase-1.md ... phase-5.md
+  phase-1.md ... phase-6.md
 Dockerfile, docker-compose.yml
 ```
 
