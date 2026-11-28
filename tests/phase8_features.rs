@@ -311,7 +311,17 @@ fn grow_to_five_and_shrink_to_three_without_losing_writes() {
             }
         })
     };
-    std::thread::sleep(Duration::from_millis(300));
+    // Wait (by progress, not by a fixed count: fsync speed varies a lot
+    // between machines) until writes are getting through, at each stage.
+    let wait_for_writes = |stage: &str| {
+        let before = acked.lock().unwrap().len();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while acked.lock().unwrap().len() <= before {
+            assert!(Instant::now() < deadline, "no write got through {stage}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_for_writes("before the membership changes");
 
     // Grow: start nodes 4 and 5 as joiners and add them one at a time,
     // killing the leader between the two.
@@ -325,6 +335,7 @@ fn grow_to_five_and_shrink_to_three_without_losing_writes() {
     let old = find_leader(&addrs);
     nodes[old] = None;
     eprintln!("killed the leader, node {}", old + 1);
+    wait_for_writes("after the leader was killed");
     let members = change(&mut admin, Request::AddNode { id: 5, addr: addrs[4].clone() });
     eprintln!("after adding 5: {members}");
     let alive: Vec<&String> = (0..5).filter(|&i| i != old).map(|i| &addrs[i]).collect();
@@ -339,14 +350,13 @@ fn grow_to_five_and_shrink_to_three_without_losing_writes() {
     nodes[gone] = None;
     let rest: Vec<&String> = (0..5).filter(|&i| i != old && i != gone).map(|i| &addrs[i]).collect();
     wait_for_members(&rest, 3);
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for_writes("after shrinking to three nodes");
     stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
 
     // Every acknowledged write is there.
     let acked = acked.lock().unwrap();
     eprintln!("{} writes acknowledged", acked.len());
-    assert!(acked.len() > 50, "too few writes got through");
     let mut c = ClusterClient::new(rest.iter().map(|a| a.to_string()).collect());
     for (k, v) in acked.iter() {
         match c.get(k) {
@@ -355,5 +365,47 @@ fn grow_to_five_and_shrink_to_three_without_losing_writes() {
         }
     }
     drop(nodes);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A client may send many requests without waiting: they're answered in the
+/// order sent, and a read sees the writes sent before it.
+#[test]
+fn pipelined_requests_are_answered_in_order() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = temp_dir("pipeline");
+    let addr = format!("127.0.0.1:{}", free_port());
+    let _node = start(1, &format!("1={addr}"), &dir);
+    std::thread::sleep(ELECTED);
+    plain_put(&addr, "warm", "up");
+
+    let sock = std::net::TcpStream::connect(&addr).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut w = sock.try_clone().unwrap();
+    // Every put of k overwrites the one before, so each answer names the
+    // request just before it: answers out of order would show.
+    let n = 200;
+    let mut batch = String::new();
+    for i in 0..n {
+        batch.push_str(&serde_json::to_string(&Request::Put { key: "k".into(), value: format!("v{i}") }).unwrap());
+        batch.push('\n');
+    }
+    batch.push_str("not json\n");
+    batch.push_str(&serde_json::to_string(&Request::Get { key: "k".into() }).unwrap());
+    batch.push('\n');
+    w.write_all(batch.as_bytes()).unwrap();
+
+    let mut r = BufReader::new(sock);
+    let mut answer = || {
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        serde_json::from_str::<Response>(&line).unwrap()
+    };
+    for i in 0..n {
+        let before = if i == 0 { None } else { Some(format!("v{}", i - 1)) };
+        assert_eq!(answer(), Response::Value(before), "answer {i}");
+    }
+    assert!(matches!(answer(), Response::Error(_)), "a bad line gets an error in its place");
+    assert_eq!(answer(), Response::Value(Some(format!("v{}", n - 1))));
     std::fs::remove_dir_all(&dir).ok();
 }

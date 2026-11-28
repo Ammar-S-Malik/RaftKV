@@ -7,6 +7,22 @@ use crate::codec::{Reader, Writer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Client ids with this bit set belong to connections that don't number
+/// their requests (the server makes one up per connection). Those requests are
+/// never retried, so they need no session: keeping one per connection would
+/// only fill the map with sessions that are never used again.
+pub const ANONYMOUS_CLIENT: u64 = 1 << 62;
+
+/// Whether `client` is an id the server made up for an unnumbered connection.
+pub fn is_anonymous(client: u64) -> bool {
+    client & ANONYMOUS_CLIENT != 0
+}
+
+/// A request that was not run because its client has already sent a newer
+/// one: the client gave up on it, and running it now could undo later writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Superseded;
+
 /// The first bytes of a binary snapshot, then its format version.
 const SNAPSHOT_MAGIC: &[u8; 4] = b"RKVS";
 const SNAPSHOT_VERSION: u32 = 1;
@@ -95,18 +111,37 @@ impl KvStore {
     /// Dropping a session is safe because clients give up on a request long
     /// before it would expire (seconds, against an hour by default): by then
     /// no copy of an old request can still turn up and be mistaken for new.
+    ///
+    /// A request older than the client's latest isn't run, and answers `None`;
+    /// `apply_checked` tells that case apart.
     pub fn apply_at(&mut self, client: u64, seq: u64, time: u64, cmd: &Command) -> Option<String> {
+        self.apply_checked(client, seq, time, cmd).unwrap_or(None)
+    }
+
+    /// `apply_at`, but a request that was superseded by a newer one from the
+    /// same client is an error, so whoever is waiting on it can be told it
+    /// didn't run. Anonymous clients (see `is_anonymous`) get no session.
+    pub fn apply_checked(
+        &mut self,
+        client: u64,
+        seq: u64,
+        time: u64,
+        cmd: &Command,
+    ) -> Result<Option<String>, Superseded> {
         if time > self.clock {
             self.clock = time;
             self.expire();
         }
+        if is_anonymous(client) {
+            return Ok(self.apply(cmd));
+        }
         let answer = match self.sessions.get(&client) {
-            Some((last, answer)) if seq == *last => answer.clone(), // A repeat: same answer, no second run.
-            Some((last, _)) if seq < *last => None, // Older than the client's latest: it gave up on this one.
+            Some((last, answer)) if seq == *last => Ok(answer.clone()), // A repeat: same answer, no second run.
+            Some((last, _)) if seq < *last => Err(Superseded),          // The client gave up on this one.
             _ => {
                 let answer = self.apply(cmd);
                 self.sessions.insert(client, (seq, answer.clone()));
-                answer
+                Ok(answer)
             }
         };
         self.touch(client);
@@ -335,6 +370,27 @@ mod tests {
         assert_eq!(kv.apply(&Command::Get { key: "a".into() }), Some("2".into()));
         assert_eq!(kv.apply(&Command::Delete { key: "a".into() }), Some("2".into()));
         assert_eq!(kv.apply(&Command::Get { key: "a".into() }), None);
+    }
+
+    #[test]
+    fn superseded_requests_are_reported_and_not_run() {
+        let mut kv = KvStore::new();
+        let put = |v: &str| Command::Put { key: "k".into(), value: v.into() };
+        assert_eq!(kv.apply_checked(1, 5, 0, &put("new")), Ok(None));
+        assert_eq!(kv.apply_checked(1, 4, 0, &put("old")), Err(Superseded));
+        assert_eq!(kv.get("k").map(String::as_str), Some("new"));
+    }
+
+    #[test]
+    fn anonymous_clients_get_no_session() {
+        let mut kv = KvStore::new();
+        let put = |v: &str| Command::Put { key: "k".into(), value: v.into() };
+        for conn in 0..100u64 {
+            assert!(kv.apply_checked(ANONYMOUS_CLIENT | conn << 32 | 1, 1, 0, &put("x")).is_ok());
+        }
+        assert_eq!(kv.sessions(), 0);
+        assert!(kv.apply_checked(7, 0, 0, &put("y")).is_ok());
+        assert_eq!(kv.sessions(), 1);
     }
 
     #[test]

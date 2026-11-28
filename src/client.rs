@@ -39,6 +39,11 @@ impl Client {
         Ok(Client { reader: BufReader::new(stream), writer })
     }
 
+    /// How long to wait for each reply from now on.
+    pub fn set_reply_timeout(&self, timeout: Duration) -> io::Result<()> {
+        self.writer.set_read_timeout(Some(timeout.max(Duration::from_millis(1))))
+    }
+
     /// Send one request and wait for its response.
     pub fn call(&mut self, req: &Request) -> io::Result<Response> {
         self.send_line(&serde_json::to_string(req)?)
@@ -77,6 +82,13 @@ impl Client {
 /// How long a cluster client waits for a TCP connection before trying another node.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 
+/// How long a cluster client waits for one reply by default. A server gives up
+/// on a request it can't commit after `--request-timeout-ms` (5 s by default)
+/// and says so; waiting a little longer than that means the client gets that
+/// answer, instead of hanging up on a request that is merely slow and sending
+/// it again elsewhere.
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(6);
+
 /// A client for a Raft cluster.
 pub struct ClusterClient {
     nodes: Vec<String>,
@@ -87,6 +99,9 @@ pub struct ClusterClient {
     seq: u64,
     /// Give up on a request after this long.
     pub timeout: Duration,
+    /// Wait this long for each reply before trying another node. Keep it above
+    /// the servers' `--request-timeout-ms`.
+    pub reply_timeout: Duration,
 }
 
 impl ClusterClient {
@@ -100,6 +115,7 @@ impl ClusterClient {
             id: random_id(),
             seq: 0,
             timeout: Duration::from_secs(15),
+            reply_timeout: REPLY_TIMEOUT,
         }
     }
 
@@ -116,7 +132,7 @@ impl ClusterClient {
         let deadline = Instant::now() + self.timeout;
         let mut last_err = String::from("no node answered");
         while Instant::now() < deadline {
-            match self.try_once(&call) {
+            match self.try_once(&call, deadline) {
                 Ok(Response::NotLeader { leader: Some(addr) }) if addr != self.target => {
                     self.switch_to(addr);
                 }
@@ -169,12 +185,14 @@ impl ClusterClient {
         &self.target
     }
 
-    fn try_once(&mut self, call: &Call) -> io::Result<Response> {
+    fn try_once(&mut self, call: &Call, deadline: Instant) -> io::Result<Response> {
+        let wait = self.reply_timeout.min(deadline.saturating_duration_since(Instant::now()));
         if self.conn.is_none() {
             // Connecting to a live node is quick; a dead one should be skipped fast.
-            self.conn = Some(Client::connect_with(&self.target, CONNECT_TIMEOUT, Duration::from_secs(2))?);
+            self.conn = Some(Client::connect_with(&self.target, CONNECT_TIMEOUT, wait)?);
         }
-        let result = self.conn.as_mut().unwrap().call_numbered(call);
+        let conn = self.conn.as_mut().unwrap();
+        let result = conn.set_reply_timeout(wait).and_then(|_| conn.call_numbered(call));
         if result.is_err() {
             self.conn = None;
         }

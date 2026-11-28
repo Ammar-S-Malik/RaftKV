@@ -250,8 +250,9 @@ fn pose_as_peer(addr: &str, hello: &str, from: u64, to: u64) -> bool {
     let mut sock = std::net::TcpStream::connect(addr).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let env = Envelope { from, to, term: 1000, msg: Message::RequestVote { last_log_index: 0, last_log_term: 0 } };
-    let msg = format!("{hello}\n{}\n", serde_json::to_string(&env).unwrap());
-    if sock.write_all(msg.as_bytes()).is_err() {
+    let mut msg = format!("{hello}\n").into_bytes();
+    raftkv::wire::frame_envelope(&env, &mut msg);
+    if sock.write_all(&msg).is_err() {
         return true;
     }
     // A peer connection never gets a reply, so reading only ends when the
@@ -277,11 +278,12 @@ fn peer_connections_are_checked() {
     let before = term();
 
     let cases = [
-        ("wrong token", format!(r#"{{"peer":{other},"token":"guess"}}"#), other),
-        ("no token", format!(r#"{{"peer":{other}}}"#), other),
-        ("not a member", r#"{"peer":9,"token":"s3cret"}"#.to_string(), 9),
-        ("claims to be this node", format!(r#"{{"peer":{leader},"token":"s3cret"}}"#), leader),
-        ("sends as another node", format!(r#"{{"peer":{other},"token":"s3cret"}}"#), third),
+        ("wrong token", format!(r#"{{"peer":{other},"proto":2,"token":"guess"}}"#), other),
+        ("no token", format!(r#"{{"peer":{other},"proto":2}}"#), other),
+        ("not a member", r#"{"peer":9,"proto":2,"token":"s3cret"}"#.to_string(), 9),
+        ("claims to be this node", format!(r#"{{"peer":{leader},"proto":2,"token":"s3cret"}}"#), leader),
+        ("sends as another node", format!(r#"{{"peer":{other},"proto":2,"token":"s3cret"}}"#), third),
+        ("old peer protocol", format!(r#"{{"peer":{other},"token":"s3cret"}}"#), other),
     ];
     for (what, hello, from) in cases {
         assert!(pose_as_peer(addr, &hello, from, leader), "{what}: the connection stayed open");

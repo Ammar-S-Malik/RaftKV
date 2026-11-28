@@ -5,8 +5,10 @@
 //! it sends any message that depends on them. Otherwise it could, for example, vote
 //! twice in the same term after a restart.
 
+use crate::codec::{Reader, Writer};
 use crate::raft::{Entry, NodeId, Snapshot, Term};
 use crate::wal::Wal;
+use crate::wire;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
@@ -170,8 +172,9 @@ impl Disk for MemDisk {
     }
 }
 
-/// One record in a node's on-disk log, stored as JSON. (Snapshots are stored
-/// in binary instead; see `snapshot_record`.)
+/// One record in a node's on-disk log as older versions wrote it, in JSON.
+/// Still read, never written: records are binary now (see `hard_state_record`
+/// and `entries_record`), as are snapshots (see `snapshot_record`).
 #[derive(Debug, Serialize, Deserialize)]
 enum Record {
     HardState(HardState),
@@ -203,6 +206,71 @@ fn snapshot_record(s: &Snapshot) -> Vec<u8> {
     b.extend_from_slice(&s.last_term.to_le_bytes());
     b.extend_from_slice(&s.data);
     b
+}
+
+/// A binary hard state record starts with this byte; a binary entries
+/// record with `ENTRIES_RECORD`. A JSON record always starts with `{`, and a
+/// snapshot record with `R`, so the first byte tells every kind apart.
+const HARD_STATE_RECORD: u8 = 1;
+const ENTRIES_RECORD: u8 = 2;
+
+fn hard_state_record(hs: &HardState) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u8(HARD_STATE_RECORD);
+    w.varint(hs.term);
+    match hs.voted_for {
+        None => w.u8(0),
+        Some(id) => {
+            w.u8(1);
+            w.varint(id);
+        }
+    }
+    w.buf
+}
+
+fn entries_record(entries: &[Entry]) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u8(ENTRIES_RECORD);
+    wire::encode_entries(&mut w, entries);
+    w.buf
+}
+
+/// Everything a compaction writes: the snapshot, the hard state, the log after it.
+fn compacted_records(snapshot: &Snapshot, hs: &HardState, log: &[Entry]) -> Vec<Vec<u8>> {
+    let mut records = vec![snapshot_record(snapshot), hard_state_record(hs)];
+    if !log.is_empty() {
+        records.push(entries_record(log));
+    }
+    records
+}
+
+fn bad_data(e: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("damaged Raft log record: {e}"))
+}
+
+/// Read a record in any format this or an older version wrote.
+fn read_record(raw: &[u8]) -> io::Result<Record> {
+    let done = |r: &Reader| if r.remaining() == 0 { Ok(()) } else { Err(bad_data("bytes left over")) };
+    match raw.first() {
+        Some(&HARD_STATE_RECORD) => {
+            let mut r = Reader::new(&raw[1..]);
+            let term = r.varint().map_err(bad_data)?;
+            let voted_for = match r.u8().map_err(bad_data)? {
+                0 => None,
+                1 => Some(r.varint().map_err(bad_data)?),
+                b => return Err(bad_data(format!("bad vote flag {b}"))),
+            };
+            done(&r)?;
+            Ok(Record::HardState(HardState { term, voted_for }))
+        }
+        Some(&ENTRIES_RECORD) => {
+            let mut r = Reader::new(&raw[1..]);
+            let entries = wire::decode_entries(&mut r).map_err(bad_data)?;
+            done(&r)?;
+            Ok(Record::Entries(entries))
+        }
+        _ => serde_json::from_slice(raw).map_err(bad_data),
+    }
 }
 
 fn read_snapshot_record(raw: &[u8]) -> io::Result<Snapshot> {
@@ -250,9 +318,7 @@ impl FileDisk {
                 log.clear();
                 continue;
             }
-            let rec: Record =
-                serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            match rec {
+            match read_record(&raw)? {
                 Record::HardState(h) => hs = h,
                 Record::Entries(entries) => {
                     if let Some(first) = entries.first() {
@@ -276,8 +342,7 @@ impl FileDisk {
         self.wal.size()
     }
 
-    fn write(&mut self, rec: &Record) {
-        let bytes = serde_json::to_vec(rec).expect("record serializes");
+    fn write(&mut self, bytes: Vec<u8>) {
         self.wal.append(&bytes).expect("write to the Raft log failed");
         self.dirty = true;
         if let Some(c) = &mut self.compaction {
@@ -322,11 +387,7 @@ impl Disk for FileDisk {
         if let Some(c) = self.compaction.take() {
             let _ = c.writer.join();
         }
-        let mut records =
-            vec![snapshot_record(snapshot), serde_json::to_vec(&Record::HardState(hs.clone())).expect("serializes")];
-        if !log.is_empty() {
-            records.push(serde_json::to_vec(&Record::Entries(log.to_vec())).expect("serializes"));
-        }
+        let records = compacted_records(snapshot, hs, log);
         self.wal.rewrite(records).expect("rewriting the Raft log for a snapshot failed");
         self.dirty = false;
     }
@@ -342,24 +403,17 @@ impl Disk for FileDisk {
         }
         let (snapshot, hs, log) = (snapshot.clone(), hs.clone(), log.to_vec());
         let tmp = self.wal.temp_path();
-        let writer = std::thread::spawn(move || {
-            let mut records =
-                vec![snapshot_record(&snapshot), serde_json::to_vec(&Record::HardState(hs)).expect("serializes")];
-            if !log.is_empty() {
-                records.push(serde_json::to_vec(&Record::Entries(log)).expect("serializes"));
-            }
-            Wal::write_file(&tmp, records)
-        });
+        let writer = std::thread::spawn(move || Wal::write_file(&tmp, compacted_records(&snapshot, &hs, &log)));
         self.compaction = Some(Compaction { writer, tail: Vec::new() });
     }
 
     fn save_hard_state(&mut self, hs: &HardState) {
-        self.write(&Record::HardState(hs.clone()));
+        self.write(hard_state_record(hs));
     }
 
     fn append_entries(&mut self, entries: &[Entry]) {
         if !entries.is_empty() {
-            self.write(&Record::Entries(entries.to_vec()));
+            self.write(entries_record(entries));
         }
     }
 

@@ -851,7 +851,8 @@ impl Sim {
             // Answer the client, but only if this is the entry its command went
             // into. A different term here means another leader overwrote it.
             if let Some((term, client, req)) = self.pending[i].remove(&a.index) {
-                if answer && term == a.term {
+                // A superseded request didn't run; its client has moved on.
+                if answer && term == a.term && !a.superseded {
                     self.respond(client, req, id, Reply::Done(a.result));
                 }
             }

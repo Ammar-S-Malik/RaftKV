@@ -21,7 +21,7 @@ pub type Index = u64;
 /// Most entries a leader puts in one AppendEntries message.
 const MAX_BATCH: usize = 64;
 /// Most key and value bytes in one AppendEntries message (one entry always
-/// goes, however big), so a message stays well inside a peer's line limit.
+/// goes, however big), so a message stays well inside a peer's frame limit.
 const MAX_BATCH_BYTES: usize = 1 << 20;
 
 /// Roughly how many bytes an entry adds to a message.
@@ -179,6 +179,9 @@ pub struct Applied {
     pub payload: Payload,
     /// What the map returned (see `KvStore::apply`). `None` for a `Noop`.
     pub result: Option<String>,
+    /// The command was not run: its client had already sent a newer request
+    /// (see `KvStore::apply_checked`). `result` is `None`.
+    pub superseded: bool,
 }
 
 /// How a read handed to `RaftNode::read` ended.
@@ -230,6 +233,11 @@ struct PendingRead {
     /// The commit index when it arrived, or `None` if this leader hadn't
     /// committed an entry of its own term yet (then it's taken once it has).
     index: Option<Index>,
+    /// The last index in this leader's log when it arrived. The read also
+    /// waits for that to be applied, so it sees every write the leader had
+    /// taken before it (even ones not committed yet), such as an earlier
+    /// write pipelined on the same connection.
+    after: Index,
     /// The heartbeat round that confirms it.
     round: u64,
     acks: BTreeSet<NodeId>,
@@ -264,6 +272,10 @@ pub struct Bugs {
     /// Answer ReadIndex reads without confirming leadership with a majority,
     /// so a deposed leader that doesn't know it yet serves stale values.
     pub read_index_skips_quorum: bool,
+    /// Answer an AppendEntries from an old term with that message's read
+    /// round, so a leader elected again later can take the answer for one to
+    /// its new rounds and confirm a read without a majority hearing of it.
+    pub echo_stale_read_round: bool,
     /// Let a leader start a membership change while an earlier one is still
     /// uncommitted.
     pub config_changes_overlap: bool,
@@ -720,7 +732,9 @@ impl RaftNode {
     ///    index covers everything committed before it was elected),
     /// 2. a majority has answered a heartbeat sent after the read arrived (so
     ///    no newer leader can have committed anything yet), and
-    /// 3. it has applied everything up to the commit index the read saw.
+    /// 3. it has applied everything up to the commit index the read saw, and
+    ///    every entry already in its log (so a read never misses a write that
+    ///    reached the leader before it).
     ///
     /// Reads that arrive together share one heartbeat round.
     pub fn read(&mut self, ctx: u64, key: String) -> bool {
@@ -728,8 +742,9 @@ impl RaftNode {
             return false;
         }
         let index = (self.term_at(self.commit_index) == Some(self.hs.term)).then_some(self.commit_index);
-        let mut read =
-            PendingRead { ctx, key, index, round: self.read_round + 1, acks: BTreeSet::new(), confirmed: false };
+        let after = self.last_index();
+        let round = self.read_round + 1;
+        let mut read = PendingRead { ctx, key, index, after, round, acks: BTreeSet::new(), confirmed: false };
         if self.cfg.bugs.read_index_skips_quorum || (self.is_voter() && self.quorum() == 1) {
             read.confirmed = true;
         } else {
@@ -761,7 +776,7 @@ impl RaftNode {
             }
         }
         while let Some(r) = self.reads.first() {
-            let ready = r.confirmed && r.index.is_some_and(|i| self.last_applied >= i);
+            let ready = r.confirmed && r.index.is_some_and(|i| self.last_applied >= i.max(r.after));
             if !ready {
                 break;
             }
@@ -921,13 +936,18 @@ impl RaftNode {
         // Rule 2: ignore messages from old terms, but tell the sender the
         // current term so it steps down.
         if env.term < self.hs.term {
+            // Never echo the read round of an old term's heartbeat. Rounds start
+            // again at 0 each time a node becomes leader, so if the sender has
+            // since been elected again, this answer (carrying our current term)
+            // would look like an answer to one of its new rounds, and confirm
+            // reads that arrived after we sent it.
+            let read_round = if self.cfg.bugs.echo_stale_read_round { self.echo_round } else { 0 };
             match env.msg {
                 Message::RequestVote { .. } => self.send(env.from, Message::RequestVoteResponse { granted: false }),
                 Message::PreVote { .. } => self.send(env.from, Message::PreVoteResponse { granted: false }),
-                Message::AppendEntries { .. } | Message::InstallSnapshot { .. } => self.send(
-                    env.from,
-                    Message::AppendEntriesResponse { success: false, match_index: 0, read_round: self.echo_round },
-                ),
+                Message::AppendEntries { .. } | Message::InstallSnapshot { .. } => {
+                    self.send(env.from, Message::AppendEntriesResponse { success: false, match_index: 0, read_round })
+                }
                 _ => {}
             }
             return;
@@ -1225,30 +1245,31 @@ impl RaftNode {
 
     /// Commit the highest entry from this term that a majority has stored.
     fn maybe_commit(&mut self) {
-        if self.role != Role::Leader {
+        if self.role != Role::Leader || self.last_index() <= self.commit_index {
             return;
         }
-        if self.last_index() <= self.commit_index {
+        // How far each voter's copy of the log goes (ours only as far as it's
+        // durable). The quorum-th highest is the highest index a majority has.
+        let mut have: Vec<Index> =
+            self.match_index.iter().filter(|(p, _)| self.voters.contains(p)).map(|(_, &m)| m).collect();
+        if self.is_voter() {
+            have.push(self.durable.min(self.last_index()));
+        }
+        let quorum = self.quorum();
+        if have.len() < quorum {
             return;
         }
-        let mut n = self.last_index();
-        while n > self.commit_index {
-            // Entries from earlier terms are never committed by counting copies
-            // (that's unsafe, see Figure 8 of the Raft paper). They're committed
-            // indirectly when an entry from this term after them is.
-            if self.term_at(n) != Some(self.hs.term) {
-                break;
-            }
-            let ours = (self.is_voter() && self.durable >= n) as usize;
-            let copies = ours + self.match_index.iter().filter(|(p, &m)| m >= n && self.voters.contains(p)).count();
-            if copies >= self.quorum() {
-                self.commit_index = n;
-                self.apply_committed();
-                self.step_down_if_removed();
-                return;
-            }
-            n -= 1;
+        have.sort_unstable_by(|a, b| b.cmp(a));
+        let n = have[quorum - 1];
+        // Entries from earlier terms are never committed by counting copies
+        // (that's unsafe, see Figure 8 of the Raft paper). They're committed
+        // indirectly when an entry from this term after them is.
+        if n <= self.commit_index || self.term_at(n) != Some(self.hs.term) {
+            return;
         }
+        self.commit_index = n;
+        self.apply_committed();
+        self.step_down_if_removed();
     }
 
     // ----- Replication (follower side) -----------------------------------
@@ -1426,8 +1447,14 @@ impl RaftNode {
         while self.last_applied < self.commit_index {
             let index = self.last_applied + 1;
             let Some(entry) = self.entry(index).cloned() else { break };
+            let mut superseded = false;
             let result = match &entry.payload {
-                Payload::Cmd { client, seq, cmd, time } => self.kv.apply_at(*client, *seq, *time, cmd),
+                Payload::Cmd { client, seq, cmd, time } => {
+                    self.kv.apply_checked(*client, *seq, *time, cmd).unwrap_or_else(|_| {
+                        superseded = true;
+                        None
+                    })
+                }
                 Payload::Noop => None,
                 Payload::Config { members } => {
                     // Kept in the map so that a snapshot carries it.
@@ -1440,7 +1467,7 @@ impl RaftNode {
                 }
             };
             self.last_applied = index;
-            self.applied.push(Applied { index, term: entry.term, payload: entry.payload, result });
+            self.applied.push(Applied { index, term: entry.term, payload: entry.payload, result, superseded });
         }
         self.maybe_snapshot();
         if !self.reads.is_empty() {
@@ -1802,6 +1829,18 @@ mod tests {
     }
 
     #[test]
+    fn read_waits_for_writes_the_leader_already_had() {
+        let mut nodes: Vec<RaftNode> = (1..=3).map(|id| node(id, 3)).collect();
+        run(&mut nodes, 100);
+        let l = leader(&nodes);
+        nodes[l].propose(9, 1, put("a", "1")).unwrap();
+        assert!(nodes[l].read(7, "a".into()), "read before the put has even been sent");
+        let msgs = nodes[l].take_messages();
+        deliver(&mut nodes, msgs);
+        assert_eq!(nodes[l].take_reads(), vec![ReadDone { ctx: 7, outcome: ReadOutcome::Value(Some("1".into())) }]);
+    }
+
+    #[test]
     fn many_reads_share_one_heartbeat_round() {
         let mut nodes: Vec<RaftNode> = (1..=3).map(|id| node(id, 3)).collect();
         run(&mut nodes, 100);
@@ -1846,6 +1885,79 @@ mod tests {
         assert!(cut_off_leader_read(false).is_empty(), "no majority answered, so no answer");
         let stale = cut_off_leader_read(true);
         assert_eq!(stale, vec![ReadDone { ctx: 1, outcome: ReadOutcome::Value(Some("old".into())) }]);
+    }
+
+    /// Node 1 leads term 1 and sends a heartbeat for read round 1 that is
+    /// delayed. It leads again in term 3, where rounds restart at 1. Node 3,
+    /// now in term 3, gets the old heartbeat and turns it down. Only then
+    /// does a read reach node 1; its own heartbeats are lost. If node 3's
+    /// answer echoed round 1, it would confirm that read with a majority (1
+    /// and 3) even though node 3 sent it before the read existed, and a
+    /// newer leader could have committed writes meanwhile. Returns the reads
+    /// node 1 finished after getting that answer.
+    fn read_after_stale_ack(bug: bool) -> Vec<ReadDone> {
+        let env = |from, to, term, msg| Envelope { from, to, term, msg };
+        let mut cfg = Config::new(1, vec![1, 2, 3], 1);
+        cfg.bugs.echo_stale_read_round = bug;
+        let mut n1 = RaftNode::new(cfg, Box::new(MemDisk::new()));
+        let win = |n1: &mut RaftNode| {
+            while n1.role() != Role::PreCandidate {
+                n1.tick();
+                n1.take_messages();
+            }
+            let t = n1.term() + 1;
+            n1.step(env(2, 1, t, Message::PreVoteResponse { granted: true }));
+            n1.step(env(2, 1, t, Message::RequestVoteResponse { granted: true }));
+            n1.take_messages();
+            assert_eq!(n1.role(), Role::Leader);
+        };
+        win(&mut n1); // Term 1.
+        assert!(n1.read(1, "a".into()));
+        let old_heartbeat = n1
+            .take_messages()
+            .into_iter()
+            .find(|e| e.to == 3 && matches!(e.msg, Message::AppendEntries { read_round: 1, .. }))
+            .expect("a heartbeat for round 1");
+        let ae = Message::AppendEntries {
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![],
+            leader_commit: 0,
+            read_round: 0,
+        };
+        n1.step(env(2, 1, 2, ae)); // Node 2 leads term 2.
+        n1.take_messages();
+        n1.take_reads();
+        win(&mut n1); // Term 3.
+        let last = n1.last_index();
+        n1.step(env(2, 1, 3, Message::AppendEntriesResponse { success: true, match_index: last, read_round: 0 }));
+        n1.take_messages();
+        assert_eq!(n1.commit_index(), last);
+
+        let mut cfg3 = Config::new(3, vec![1, 2, 3], 3);
+        cfg3.bugs.echo_stale_read_round = bug;
+        let mut n3 = RaftNode::new(cfg3, Box::new(MemDisk::new()));
+        n3.step(env(1, 3, 3, Message::RequestVote { last_log_index: last, last_log_term: 3 }));
+        n3.take_messages();
+        n3.step(old_heartbeat);
+        let stale_answer = n3.take_messages().pop().expect("an answer");
+
+        assert!(n1.read(2, "a".into()));
+        n1.take_messages(); // Lost.
+        assert!(n1.take_reads().is_empty());
+        n1.step(stale_answer);
+        n1.take_messages();
+        n1.take_reads()
+    }
+
+    #[test]
+    fn old_terms_heartbeat_answer_does_not_confirm_a_read() {
+        assert!(read_after_stale_ack(false).is_empty(), "no majority heard of the read");
+        assert_eq!(
+            read_after_stale_ack(true),
+            vec![ReadDone { ctx: 2, outcome: ReadOutcome::Value(None) }],
+            "the planted bug was not caught"
+        );
     }
 
     #[test]

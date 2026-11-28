@@ -9,7 +9,8 @@
 //!
 //! Every node listens on one port for both peers and clients (by default its own
 //! address from `--peers`; override with `--listen`). A connection that starts
-//! with `{"peer":N}` is node N; anything else is a client.
+//! with a JSON hello line, `{"peer":N,"proto":2,...}`, is node N, and after it
+//! sends only binary frames (see `raftkv::wire`); anything else is a client.
 //!
 //! A peer connection is only accepted from a node this one knows of (from
 //! `--peers` or a membership change), and every message on it must come from
@@ -41,10 +42,11 @@
 //! queue behind a crowd of clients, there's a cap on open client connections,
 //! and a request line has a maximum length.
 
-use raftkv::kv::Command;
+use raftkv::kv::{Command, ANONYMOUS_CLIENT};
 use raftkv::protocol::{Call, Request, Response, Status};
 use raftkv::raft::{ConfChange, Config, Envelope, Index, NodeId, RaftNode, ReadOutcome, Role, Term};
 use raftkv::storage::FileDisk;
+use raftkv::wire::{self, MAX_PEER_FRAME, PEER_PROTOCOL};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -68,17 +70,19 @@ const MAX_BATCH: usize = 4_096;
 const MAX_CLIENTS: usize = 4_096;
 /// Longest request line a client may send.
 const MAX_CLIENT_LINE: usize = 1 << 20;
-/// Longest line a peer may send. Snapshots travel in chunks of at most
-/// `MAX_SNAPSHOT_CHUNK` bytes, which base64 makes a third bigger, so this
-/// leaves room for a full chunk or a full batch of entries.
-const MAX_PEER_LINE: usize = 8 << 20;
-/// Largest `--snapshot-chunk` allowed.
+/// Most requests one client connection may have waiting for answers.
+const MAX_IN_FLIGHT: usize = 256;
+/// Largest `--snapshot-chunk` allowed (well inside `MAX_PEER_FRAME`).
 const MAX_SNAPSHOT_CHUNK: usize = 4 << 20;
 
 /// The first line a peer sends on a new connection.
 #[derive(Serialize, Deserialize)]
 struct Hello {
     peer: NodeId,
+    /// The peer protocol the sender speaks (`PEER_PROTOCOL`). Missing in
+    /// hellos from older versions, which sent JSON messages instead.
+    #[serde(default)]
+    proto: u32,
     /// The shared cluster token, if the cluster uses one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     token: Option<String>,
@@ -108,6 +112,12 @@ impl PeerCheck {
         let open = self.open.load(std::sync::atomic::Ordering::Relaxed);
         if hello.peer == self.id || !(open || self.known.read().unwrap().contains(&hello.peer)) {
             return Some(format!("node {} is not another member of this cluster", hello.peer));
+        }
+        if hello.proto != PEER_PROTOCOL {
+            return Some(format!(
+                "node {} speaks peer protocol {}, not {PEER_PROTOCOL} (upgrade every node)",
+                hello.peer, hello.proto
+            ));
         }
         match (&self.token, &hello.token) {
             (None, _) => None,
@@ -321,7 +331,12 @@ impl Peers {
         for (p, addr) in wanted {
             if !self.senders.contains_key(&p) {
                 let (tx, rx) = mpsc::channel::<Envelope>(10_000);
-                let hello = Hello { peer: self.me, token: self.token.clone(), addr: Some(self.my_addr.clone()) };
+                let hello = Hello {
+                    peer: self.me,
+                    proto: PEER_PROTOCOL,
+                    token: self.token.clone(),
+                    addr: Some(self.my_addr.clone()),
+                };
                 tokio::spawn(peer_sender(hello, addr.clone(), rx));
                 self.senders.insert(p, (addr, tx));
             }
@@ -477,7 +492,9 @@ async fn driver(
         // 4. Answer clients whose commands have now been applied.
         for applied in node.take_applied() {
             if let Some((term, _, reply)) = waiting.remove(&applied.index) {
-                let resp = if term == applied.term {
+                let resp = if term == applied.term && applied.superseded {
+                    Response::Error("superseded: this client has already sent a newer request; not run".into())
+                } else if term == applied.term {
                     Response::Value(applied.result)
                 } else {
                     // Another leader's entry won this slot; ours was dropped.
@@ -609,14 +626,15 @@ async fn peer_sender(hello: Hello, addr: String, mut rx: mpsc::Receiver<Envelope
                 if w.write_all(hello.as_bytes()).await.is_err() {
                     continue;
                 }
+                let mut buf = Vec::new();
                 loop {
                     let Some(env) = rx.recv().await else { return };
-                    let mut buf = serde_json::to_string(&env).unwrap() + "\n";
+                    buf.clear();
+                    wire::frame_envelope(&env, &mut buf);
                     while let Ok(env) = rx.try_recv() {
-                        buf.push_str(&serde_json::to_string(&env).unwrap());
-                        buf.push('\n');
+                        wire::frame_envelope(&env, &mut buf);
                     }
-                    if w.write_all(buf.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                    if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
                         break; // Link dropped: reconnect.
                     }
                 }
@@ -653,14 +671,14 @@ fn process_nonce() -> u64 {
 
 /// The client id given to a connection that doesn't number its requests.
 ///
-/// Sessions live in the replicated map, so this id must not repeat on another
-/// node or after a restart: if it did, a new connection's first request would
-/// look like a repeat of an old one, get the old answer and never run. So it
-/// mixes a per-process random number (30 bits) with the connection number (32
-/// bits). Bit 62 is always set and bit 63 never is, which keeps it apart from
-/// `ClusterClient` ids (always below 2^62).
+/// Bit 62 (`ANONYMOUS_CLIENT`) is always set and bit 63 never is, which
+/// keeps it apart from `ClusterClient` ids (always below 2^62), and tells the
+/// state machine not to keep a session for it (these requests are never
+/// retried, so a session would only take up room for an hour). The rest
+/// mixes a per-process random number (30 bits) with the connection number
+/// (32 bits), so ids differ between connections, nodes and restarts anyway.
 fn anon_client_id(nonce: u64, conn: u64) -> u64 {
-    (1u64 << 62) | ((nonce & 0x3FFF_FFFF) << 32) | (conn & 0xFFFF_FFFF)
+    ANONYMOUS_CLIENT | ((nonce & 0x3FFF_FFFF) << 32) | (conn & 0xFFFF_FFFF)
 }
 
 /// Read one line of at most `max` bytes (without its line ending). `Ok(None)`
@@ -679,6 +697,20 @@ async fn read_line<R: AsyncBufRead + Unpin>(r: &mut R, max: usize) -> std::io::R
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
     }
     String::from_utf8(buf).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Read one peer frame (a u32 little-endian length, then that many bytes)
+/// into `buf`. An error at the end of the stream or for an oversized frame.
+async fn read_frame<R: AsyncBufRead + Unpin>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len).await?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_PEER_FRAME {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "peer frame too long"));
+    }
+    buf.resize(len, 0);
+    r.read_exact(buf).await?;
+    Ok(())
 }
 
 async fn handle_connection(
@@ -702,8 +734,15 @@ async fn handle_connection(
         if let Some(addr) = hello.addr.clone().filter(|a| !a.is_empty()) {
             check.heard.write().unwrap().insert(hello.peer, addr);
         }
-        while let Ok(Some(line)) = read_line(&mut r, MAX_PEER_LINE).await {
-            let Ok(env) = serde_json::from_str::<Envelope>(&line) else { return };
+        let mut frame = Vec::new();
+        while read_frame(&mut r, &mut frame).await.is_ok() {
+            let env = match wire::decode_envelope(&frame) {
+                Ok(env) => env,
+                Err(e) => {
+                    log(check.id, format!("dropped the connection from node {}: bad message: {e}", hello.peer));
+                    return;
+                }
+            };
             if env.from != hello.peer || env.to != check.id {
                 log(
                     check.id,
@@ -722,16 +761,49 @@ async fn handle_connection(
     }
 
     // A client, if there's room for one more.
-    let Ok(_slot) = client_slots.try_acquire_owned() else {
+    let Ok(slot) = client_slots.try_acquire_owned() else {
         let out = serde_json::to_string(&Response::Error("too many client connections".into())).unwrap() + "\n";
         let _ = w.write_all(out.as_bytes()).await;
         return;
     };
-    // Plain requests (no number) get one made up per connection, so they
-    // still run at most once each, but can't be safely retried elsewhere.
+    // Requests are pipelined: this task keeps reading and handing them to
+    // the driver, up to MAX_IN_FLIGHT at a time, while the writer below sends
+    // the answers back in the order the requests came. Requests in flight
+    // together are concurrent: a get sent right after a put, without waiting
+    // for the put's answer, may or may not see it.
+    let (order_tx, mut order_rx) = mpsc::channel::<oneshot::Receiver<Response>>(MAX_IN_FLIGHT);
+    let writer = tokio::spawn(async move {
+        let _slot = slot;
+        let mut w = BufWriter::new(w);
+        while let Some(rx) = order_rx.recv().await {
+            let resp = rx.await.unwrap_or_else(|_| Response::Error("node shutting down".into()));
+            let out = serde_json::to_string(&resp).unwrap() + "\n";
+            if w.write_all(out.as_bytes()).await.is_err() {
+                return;
+            }
+            // Flush once nothing more is ready, so answers that finish
+            // together go out in one write.
+            if order_rx.is_empty() && w.flush().await.is_err() {
+                return;
+            }
+        }
+        let _ = w.flush().await;
+    });
+    // Plain requests (no number) get an id made up per connection; see
+    // `anon_client_id`.
     let mut anon_seq = 0u64;
-    let mut line = Some(first);
-    while let Some(text) = line {
+    let mut line = Ok(Some(first));
+    loop {
+        let text = match line {
+            Ok(Some(text)) => text,
+            Ok(None) => break,
+            Err(e) => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Response::Error(format!("bad request: {e}")));
+                let _ = order_tx.send(rx).await;
+                break;
+            }
+        };
         let call = match serde_json::from_str::<Call>(&text) {
             Ok(call) => Some(call),
             Err(_) => serde_json::from_str::<Request>(&text).ok().map(|req| {
@@ -739,27 +811,22 @@ async fn handle_connection(
                 Call { client: anon_client, seq: anon_seq, req }
             }),
         };
-        let resp = match call {
-            None => Response::Error("bad request".into()),
-            Some(call) => {
-                let (tx, rx) = oneshot::channel();
-                if inbox.clients.send(ClientRequest { call, reply: tx }).await.is_err() {
-                    return;
-                }
-                rx.await.unwrap_or_else(|_| Response::Error("node shutting down".into()))
-            }
-        };
-        let out = serde_json::to_string(&resp).unwrap() + "\n";
-        if w.write_all(out.as_bytes()).await.is_err() {
-            return;
+        let (tx, rx) = oneshot::channel();
+        if order_tx.send(rx).await.is_err() {
+            return; // The writer stopped: the client went away.
         }
-        line = match read_line(&mut r, MAX_CLIENT_LINE).await {
-            Ok(line) => line,
-            Err(e) => {
-                let out = serde_json::to_string(&Response::Error(format!("bad request: {e}"))).unwrap() + "\n";
-                let _ = w.write_all(out.as_bytes()).await;
-                return;
+        match call {
+            None => {
+                let _ = tx.send(Response::Error("bad request".into()));
             }
-        };
+            Some(call) => {
+                if inbox.clients.send(ClientRequest { call, reply: tx }).await.is_err() {
+                    break;
+                }
+            }
+        }
+        line = read_line(&mut r, MAX_CLIENT_LINE).await;
     }
+    drop(order_tx);
+    let _ = writer.await; // Send every answer still owed before closing.
 }

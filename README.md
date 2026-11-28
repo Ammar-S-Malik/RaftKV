@@ -64,13 +64,15 @@ fault scenarios with a **linearizability checker**, and in a real **tokio/TCP cl
 - **Durability before visibility.** A node never sends a message that depends on state it hasn't
   fsynced, and a leader counts its own copy of an entry towards a majority only once it's durable.
 - **Reads use ReadIndex.** The leader confirms with a majority that it still leads, waits until it
-  has applied everything committed when the read arrived, and answers from its map. That's
-  linearizable without relying on clocks, and writes nothing to the log (`--read-path log` keeps
-  the old way).
+  has applied everything committed when the read arrived (and every entry already in its log, so a
+  read always sees writes sent before it), and answers from its map. That's linearizable without
+  relying on clocks, and writes nothing to the log (`--read-path log` keeps the old way).
+- **Binary on the inside.** Log records and peer messages use a compact varint encoding
+  ([`wire.rs`](src/wire.rs)); only the client protocol is JSON.
 
 ## Correctness testing
 
-`cargo test` runs 90 tests, including:
+`cargo test` runs 101 tests, including:
 
 | Test | What it checks |
 |---|---|
@@ -97,6 +99,7 @@ the test suite asserts that each one is caught:
 - taking snapshot chunks in any order
 - overlapping membership changes
 - going by the latest committed config instead of the latest one in the log
+- answering an old term's heartbeat with its read round, so it confirms a later read
 
 Beyond the test suite, 110,000 simulated seeds were run from the command line with no violations:
 
@@ -265,7 +268,9 @@ written into the log, so every node expires the same ones.
 
 ## Client protocol
 
-Newline-delimited JSON over TCP; each request line gets one response line. Cluster clients include
+Newline-delimited JSON over TCP; each request line gets one response line, in order. Requests may be
+pipelined (up to 256 waiting per connection); pipelined requests are concurrent, except that a get
+always sees the writes sent before it. Cluster clients include
 a client id and sequence number so that retries are applied at most once:
 
 ```text
@@ -274,6 +279,10 @@ a client id and sequence number so that retries are applied at most once:
 -> {"client":8812,"seq":0,"req":{"Put":{"key":"color","value":"blue"}}}
 <- {"Value":null}
 ```
+
+Requests without a number are run at most once too, but the server keeps no session for them, so
+they can't be retried safely on another connection. A numbered request older than its client's latest
+is not run, and gets an `Error` saying so.
 
 `Put` and `Delete` return the previous value, and `Get` returns the current value. `Status` reports a
 node's role, term, leader, commit index, snapshot index and the cluster's members. `AddNode` and
@@ -285,9 +294,10 @@ node's role, term, leader, commit index, snapshot index and the cluster's member
 src/
   raft.rs               Raft: elections, replication, commit, snapshots, ReadIndex, membership (pure state machine)
   storage.rs            Disk trait; file-backed and in-memory implementations
-  wal.rs                Checksummed write-ahead log with torn-write recovery and atomic rewrite
+  wal.rs                Checksummed write-ahead log (headers too) with torn-write recovery and atomic rewrite
   kv.rs                 Key-value state machine with per-client deduplication; binary snapshot format
   codec.rs              Varints, length-prefixed strings and base64 (hand-written)
+  wire.rs               Binary encoding of log entries and peer messages
   linearizability.rs    Linearizability checker (Wing-Gong search with memoization)
   sim.rs                Deterministic cluster simulator with fault injection
   client.rs             Single-node and cluster clients
@@ -316,6 +326,7 @@ added, how it was tested, and what went wrong along the way:
 6. [Snapshots, compaction and benchmarks](docs/phase-6.md)
 7. [Hardening: crash testing, bounded resources, peer checks, Docker](docs/phase-7.md)
 8. [Pre-vote, ReadIndex, binary chunked snapshots and membership changes](docs/phase-8.md)
+9. [Review fixes: a ReadIndex bug, binary encoding, WAL v2, pipelining](docs/phase-9.md)
 
 ## Limitations and future work
 
@@ -332,6 +343,9 @@ added, how it was tested, and what went wrong along the way:
   peers. A node that has no leader, or is waiting to join, also lets in peers it hasn't heard of (a new
   member may be leading), so then the token is the only check.
 - **Session expiry trusts leader clocks** to agree to within much less than the session lifetime (an hour).
+- **No rolling upgrades across peer protocol versions.** Phase 9 nodes speak peer protocol 2 (binary)
+  and refuse older nodes, so upgrade every node together. Data directories from older versions are
+  read as they are and rewritten in the new format when opened.
 
 ## License
 

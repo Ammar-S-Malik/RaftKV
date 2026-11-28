@@ -14,6 +14,7 @@
 //!     raftkv-sim --bug-snapshot-chunks-unchecked another: a follower takes snapshot chunks in any order
 //!     raftkv-sim --bug-config-changes-overlap another: a leader starts a membership change before the last one committed
 //!     raftkv-sim --bug-config-on-commit another: nodes go by the latest committed config, not the latest one in the log
+//!     raftkv-sim --bug-echo-stale-read-round another: answers to an old term's heartbeat confirm new reads
 
 use raftkv::raft::Bugs;
 use raftkv::sim::{run_seeds, Sim, SimConfig};
@@ -21,7 +22,7 @@ use raftkv::sim::{run_seeds, Sim, SimConfig};
 fn usage() -> ! {
     eprintln!(
         "usage: raftkv-sim [--seeds N] [--start S] [--seed S [--verbose]] [--membership] \
-         [--bug-vote-twice] [--bug-skip-log-check] [--bug-stale-reads] [--bug-ignore-snapshot] [--bug-send-before-sync] [--bug-read-index-skips-quorum] [--bug-snapshot-chunks-unchecked] [--bug-config-changes-overlap] [--bug-config-on-commit]"
+         [--bug-vote-twice] [--bug-skip-log-check] [--bug-stale-reads] [--bug-ignore-snapshot] [--bug-send-before-sync] [--bug-read-index-skips-quorum] [--bug-snapshot-chunks-unchecked] [--bug-config-changes-overlap] [--bug-config-on-commit] [--bug-echo-stale-read-round]"
     );
     std::process::exit(2);
 }
@@ -48,6 +49,7 @@ fn main() {
             "--bug-snapshot-chunks-unchecked" => bugs.snapshot_chunks_unchecked = true,
             "--bug-config-changes-overlap" => bugs.config_changes_overlap = true,
             "--bug-config-on-commit" => bugs.config_on_commit = true,
+            "--bug-echo-stale-read-round" => bugs.echo_stale_read_round = true,
             _ => usage(),
         }
     }

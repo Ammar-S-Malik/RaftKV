@@ -2,8 +2,9 @@
 //!
 //! - `Writer` / `Reader`: little-endian integers and length-prefixed byte
 //!   strings, for the binary snapshot format (see `KvStore::encode`).
-//! - `base64`: standard base64 with padding, for carrying snapshot chunks
-//!   inside the JSON messages that peers exchange.
+//! - `base64`: standard base64 with padding, for snapshot chunks in the JSON
+//!   form of peer messages (peers send binary now, see `wire`; JSON is still
+//!   handy for debugging and tests).
 
 /// Appends fixed-width little-endian integers and length-prefixed bytes.
 #[derive(Default)]
