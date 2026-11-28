@@ -22,8 +22,8 @@ node replays that log into its own in-memory key-value map.
 |---|---|---|---|
 | 1 | Single-node store: get/put/delete, client protocol, write-ahead log with `fsync` | It survives `kill -9` without losing acknowledged writes | ✅ Done |
 | 2 | Raft leader election, run in a deterministic simulator | Exactly one leader per term, across 10,000 random seeds | ✅ Done |
-| 3 | Log replication and commit | Every node applies the same commands in the same order, under message loss | ⏳ Next |
-| 4 | Linearizability checker plus fault injection: partitions, crashes, restarts | Thousands of seeded runs with no violations, and any failing seed replays exactly | |
+| 3 | Log replication and commit | Every node applies the same commands in the same order, under message loss | ✅ Done |
+| 4 | Linearizability checker plus fault injection: partitions, crashes, restarts | Thousands of seeded runs with no violations, and any failing seed replays exactly | ⏳ Next |
 | 5 | Real networked cluster with tokio and TCP, a CLI client, Docker Compose 3-node setup | You can kill the leader mid-benchmark and the cluster recovers | |
 | 6 | Snapshots and log compaction, then benchmarks against etcd on the same hardware | A throughput and latency table | |
 | Stretch | Fast reads through leader leases, membership changes, sharding with multiple Raft groups | | |
@@ -32,6 +32,7 @@ Each finished phase has a plain-English write-up in [`docs/`](docs/):
 
 - [Phase 1: A single-node store that survives crashes](docs/phase-1.md)
 - [Phase 2: Leader election, tested in a simulator](docs/phase-2.md)
+- [Phase 3: Log replication and commit](docs/phase-3.md)
 
 ## Quick start
 
@@ -67,6 +68,10 @@ This includes:
 - **Phase 2 election test:** 10,000 seeded simulations of clusters on a lossy,
   partitioned network. No term may ever have two leaders, and once the network
   heals, every node must follow a single leader.
+- **Phase 3 replication test:** 10,000 seeded simulations with commands flowing
+  through a lossy network. Every apply on every node is checked: two nodes may never
+  apply different commands at the same log index, and once the network heals, every
+  node must hold an identical key-value map.
 
 ## The simulator
 
@@ -87,7 +92,7 @@ src/
   wal.rs                write-ahead log: checksummed, fsynced, recovers from torn writes
   protocol.rs           client protocol: one JSON request/response per line over TCP
   client.rs             blocking client library
-  raft.rs               the Raft node: terms, votes, heartbeats (pure logic, no I/O)
+  raft.rs               the Raft node: elections, log replication, commit (pure logic, no I/O)
   storage.rs            what Raft must keep on disk, plus an in-memory disk for tests
   sim.rs                deterministic network simulator and safety checks
   bin/
@@ -97,9 +102,11 @@ src/
 tests/
   phase1_crash_recovery.rs
   phase2_election.rs
+  phase3_replication.rs
 docs/
   phase-1.md
   phase-2.md
+  phase-3.md
 ```
 
 ## Client protocol
