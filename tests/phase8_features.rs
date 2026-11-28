@@ -11,6 +11,9 @@
 //!   leader cut off from the majority never answers a read.
 //! - Snapshots are binary and travel in chunks: a node that missed everything
 //!   catches up through a snapshot sent as 100+ small chunks over real TCP.
+//! - Membership changes: a 3-node cluster grows to 5 and shrinks back to 3
+//!   under a steady stream of writes, with the leader killed in between, and
+//!   every acknowledged write is still there at the end.
 
 use raftkv::client::{Client, ClusterClient};
 use raftkv::protocol::{Call, Request, Response};
@@ -41,14 +44,23 @@ fn start(id: u64, peers: &str, dir: &Path) -> Node {
     start_with(id, peers, dir, &[])
 }
 
+/// Set RAFTKV_TEST_LOGS to a folder to keep each server's log there.
 fn start_with(id: u64, peers: &str, dir: &Path, extra: &[&str]) -> Node {
+    let stderr = match std::env::var_os("RAFTKV_TEST_LOGS") {
+        Some(logs) => {
+            let name = format!("{}-n{id}.log", dir.file_name().unwrap().to_string_lossy());
+            let file = std::fs::OpenOptions::new().create(true).append(true).open(Path::new(&logs).join(name));
+            Stdio::from(file.expect("open the log file"))
+        }
+        None => Stdio::null(),
+    };
     Node(
         Command::new(env!("CARGO_BIN_EXE_raftkv-server"))
             .args(["--id", &id.to_string(), "--peers", peers, "--data"])
             .arg(dir.join(format!("n{id}")))
             .args(extra)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn()
             .expect("start raftkv-server"),
     )
@@ -242,6 +254,105 @@ fn far_behind_node_catches_up_through_a_chunked_snapshot() {
     let mut c = ClusterClient::new(addrs.clone());
     for key in ["k0", "k999", "k1999"] {
         assert!(matches!(c.get(key), Ok(Response::Value(Some(_)))), "{key} missing");
+    }
+    drop(nodes);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Wait until every node in `addrs` reports `want` committed members.
+fn wait_for_members(addrs: &[&String], want: usize) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let ok = addrs
+            .iter()
+            .all(|a| ClusterClient::status(a).is_ok_and(|s| s.members.len() == want && s.members_committed));
+        if ok {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the nodes never agreed on {want} members");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn change(admin: &mut ClusterClient, req: Request) -> String {
+    match admin.call(req.clone()) {
+        Ok(Response::Value(Some(members))) => members,
+        other => panic!("{req:?} failed: {other:?}"),
+    }
+}
+
+#[test]
+fn grow_to_five_and_shrink_to_three_without_losing_writes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let dir = temp_dir("membership");
+    let addrs: Vec<String> = (0..5).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let first3 = (0..3).map(|i| format!("{}={}", i + 1, addrs[i])).collect::<Vec<_>>().join(",");
+    let mut nodes: Vec<Option<Node>> = (0..5).map(|_| None).collect();
+    for (i, n) in nodes.iter_mut().enumerate().take(3) {
+        *n = Some(start(i as u64 + 1, &first3, &dir));
+    }
+    find_leader(&addrs[..3]);
+
+    // A writer that keeps going the whole time, remembering what was acknowledged.
+    let stop = Arc::new(AtomicBool::new(false));
+    let acked = Arc::new(Mutex::new(Vec::new()));
+    let writer = {
+        let (stop, acked, addrs) = (stop.clone(), acked.clone(), addrs.clone());
+        std::thread::spawn(move || {
+            let mut c = ClusterClient::new(addrs);
+            let mut i = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let (k, v) = (format!("k{i}"), format!("v{i}"));
+                if let Ok(Response::Value(_)) = c.put(&k, &v) {
+                    acked.lock().unwrap().push((k, v));
+                }
+                i += 1;
+            }
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Grow: start nodes 4 and 5 as joiners and add them one at a time,
+    // killing the leader between the two.
+    for i in 3..5 {
+        let peers = format!("{first3},{}={}", i + 1, addrs[i]);
+        nodes[i] = Some(start_with(i as u64 + 1, &peers, &dir, &["--join"]));
+    }
+    let mut admin = ClusterClient::new(addrs.clone());
+    let members = change(&mut admin, Request::AddNode { id: 4, addr: addrs[3].clone() });
+    eprintln!("after adding 4: {members}");
+    let old = find_leader(&addrs);
+    nodes[old] = None;
+    eprintln!("killed the leader, node {}", old + 1);
+    let members = change(&mut admin, Request::AddNode { id: 5, addr: addrs[4].clone() });
+    eprintln!("after adding 5: {members}");
+    let alive: Vec<&String> = (0..5).filter(|&i| i != old).map(|i| &addrs[i]).collect();
+    wait_for_members(&alive, 5);
+
+    // Shrink: remove the dead node, then one live node that isn't the leader.
+    change(&mut admin, Request::RemoveNode { id: old as u64 + 1 });
+    let l = find_leader(&addrs);
+    let gone = (0..5).find(|&i| i != old && i != l).unwrap();
+    let members = change(&mut admin, Request::RemoveNode { id: gone as u64 + 1 });
+    eprintln!("after removing {} and {}: {members}", old + 1, gone + 1);
+    nodes[gone] = None;
+    let rest: Vec<&String> = (0..5).filter(|&i| i != old && i != gone).map(|i| &addrs[i]).collect();
+    wait_for_members(&rest, 3);
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+
+    // Every acknowledged write is there.
+    let acked = acked.lock().unwrap();
+    eprintln!("{} writes acknowledged", acked.len());
+    assert!(acked.len() > 50, "too few writes got through");
+    let mut c = ClusterClient::new(rest.iter().map(|a| a.to_string()).collect());
+    for (k, v) in acked.iter() {
+        match c.get(k) {
+            Ok(Response::Value(Some(got))) => assert_eq!(&got, v, "{k} has the wrong value"),
+            other => panic!("acknowledged write {k} is missing: {other:?}"),
+        }
     }
     drop(nodes);
     std::fs::remove_dir_all(&dir).ok();

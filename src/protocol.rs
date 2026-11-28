@@ -22,6 +22,7 @@
 
 use crate::kv::Command;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
@@ -37,6 +38,16 @@ pub enum Request {
     },
     /// Ask a cluster node about itself (role, term, leader, log position).
     Status,
+    /// Add a node to the cluster (it must be running, started with `--join`).
+    /// Answered once it has caught up and a config with it is committed.
+    AddNode {
+        id: u64,
+        addr: String,
+    },
+    /// Take a node out of the cluster. Answered once that is committed.
+    RemoveNode {
+        id: u64,
+    },
 }
 
 impl Request {
@@ -46,7 +57,7 @@ impl Request {
             Request::Get { key } => Some(Command::Get { key }),
             Request::Put { key, value } => Some(Command::Put { key, value }),
             Request::Delete { key } => Some(Command::Delete { key }),
-            Request::Status => None,
+            Request::Status | Request::AddNode { .. } | Request::RemoveNode { .. } => None,
         }
     }
 }
@@ -71,6 +82,15 @@ pub struct Status {
     pub last_log_index: u64,
     /// Entries up to here have been folded into a snapshot and dropped.
     pub snapshot_index: u64,
+    /// The cluster's members (id and address) by this node's latest config.
+    #[serde(default)]
+    pub members: BTreeMap<u64, String>,
+    /// Whether that config is committed (no change in progress).
+    #[serde(default)]
+    pub members_committed: bool,
+    /// Leader only: nodes being added that are still catching up.
+    #[serde(default)]
+    pub learners: Vec<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

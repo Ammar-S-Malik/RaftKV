@@ -5,7 +5,9 @@
 //!     raftkv-cli --cluster 127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003 put color blue
 //!     raftkv-cli --cluster ... get color
 //!     raftkv-cli --cluster ... del color
-//!     raftkv-cli --cluster ... status          (role, term and log position of every node)
+//!     raftkv-cli --cluster ... status          (role, term and log position of every node, and the members)
+//!     raftkv-cli --cluster ... add-node 4 127.0.0.1:7004   (the node must be running, started with --join)
+//!     raftkv-cli --cluster ... remove-node 4
 //!
 //! Or talk to a single server (the Phase 1 store, or one cluster node directly):
 //!
@@ -14,10 +16,10 @@
 //! The cluster can also be given in the RAFTKV_CLUSTER environment variable.
 
 use raftkv::client::{Client, ClusterClient};
-use raftkv::protocol::Response;
+use raftkv::protocol::{Request, Response};
 
 fn usage() -> ! {
-    eprintln!("usage: raftkv-cli [--cluster ADDR,ADDR,... | --addr ADDR] (get KEY | put KEY VALUE | del KEY | status)");
+    eprintln!("usage: raftkv-cli [--cluster ADDR,ADDR,... | --addr ADDR] (get KEY | put KEY VALUE | del KEY | status | add-node ID ADDR | remove-node ID)");
     std::process::exit(2);
 }
 
@@ -57,10 +59,13 @@ fn main() {
                 return print_status(&nodes);
             }
             let mut c = ClusterClient::new(nodes);
+            let id = |s: &str| s.parse::<u64>().unwrap_or_else(|_| fail("a node id is a number"));
             match cmd.as_slice() {
                 ["get", key] => c.get(key),
                 ["put", key, value] => c.put(key, value),
                 ["del", key] | ["delete", key] => c.delete(key),
+                ["add-node", n, addr] => c.call(Request::AddNode { id: id(n), addr: addr.to_string() }),
+                ["remove-node", n] => c.call(Request::RemoveNode { id: id(n) }),
                 _ => usage(),
             }
         }
@@ -87,24 +92,39 @@ fn main() {
 }
 
 fn print_status(nodes: &[String]) {
+    let mut members = None;
     println!(
         "{:<22} {:>4}  {:<9} {:>6}  {:>6}  {:>8}  {:>8}  {:>8}",
         "node", "id", "role", "term", "leader", "commit", "last log", "snapshot"
     );
     for addr in nodes {
         match ClusterClient::status(addr) {
-            Ok(s) => println!(
-                "{:<22} {:>4}  {:<9} {:>6}  {:>6}  {:>8}  {:>8}  {:>8}",
-                addr,
-                s.id,
-                s.role,
-                s.term,
-                s.leader.map_or("-".to_string(), |l| l.to_string()),
-                s.commit_index,
-                s.last_log_index,
-                s.snapshot_index
-            ),
+            Ok(s) => {
+                println!(
+                    "{:<22} {:>4}  {:<9} {:>6}  {:>6}  {:>8}  {:>8}  {:>8}",
+                    addr,
+                    s.id,
+                    s.role,
+                    s.term,
+                    s.leader.map_or("-".to_string(), |l| l.to_string()),
+                    s.commit_index,
+                    s.last_log_index,
+                    s.snapshot_index
+                );
+                if s.role == "Leader" || members.is_none() {
+                    members = Some((s.members.clone(), s.members_committed, s.learners.clone(), s.role == "Leader"));
+                }
+            }
             Err(e) => println!("{addr:<22}  down ({e})"),
+        }
+    }
+    if let Some((m, committed, learners, from_leader)) = members {
+        let list: Vec<String> = m.iter().map(|(id, a)| format!("{id}={a}")).collect();
+        let source = if from_leader { "leader" } else { "a follower; no leader answered" };
+        let state = if committed { "committed" } else { "change in progress" };
+        println!("members ({source}, {state}): {}", list.join(","));
+        if !learners.is_empty() {
+            println!("catching up before they join: {learners:?}");
         }
     }
 }

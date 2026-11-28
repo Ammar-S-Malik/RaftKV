@@ -47,6 +47,11 @@ pub struct KvStore {
     /// How many sessions have expired so far.
     #[serde(default)]
     expired: u64,
+    /// The cluster's members (node id and address) as of the last applied
+    /// membership change, if there has been one. Lives here so snapshots
+    /// carry it; Raft goes by newer configs in its log first.
+    #[serde(default)]
+    members: Option<BTreeMap<u64, String>>,
     /// The same sessions, oldest use first (rebuilt from `last_used` on load).
     #[serde(skip)]
     by_age: BTreeSet<(u64, u64)>,
@@ -171,6 +176,14 @@ impl KvStore {
         self.data.is_empty()
     }
 
+    pub fn members(&self) -> Option<&BTreeMap<u64, String>> {
+        self.members.as_ref()
+    }
+
+    pub fn set_members(&mut self, members: BTreeMap<u64, String>) {
+        self.members = Some(members);
+    }
+
     /// The whole store (data and client sessions) in the binary snapshot
     /// format, version 1:
     ///
@@ -180,6 +193,7 @@ impl KvStore {
     ///           count, then per key:     key, value  (each a length + bytes)
     ///           count, then per session: client  seq  answer (0, or 1 + length + bytes)
     ///           count, then per client:  client  last used
+    ///           members: 0, or 1 + count, then per member: id, address
     /// ```
     ///
     /// The header integers are fixed-width little-endian; everything in the
@@ -210,6 +224,17 @@ impl KvStore {
         for (&client, &time) in &self.last_used {
             b.varint(client);
             b.varint(time);
+        }
+        match &self.members {
+            None => b.u8(0),
+            Some(m) => {
+                b.u8(1);
+                b.varint(m.len() as u64);
+                for (&id, addr) in m {
+                    b.varint(id);
+                    b.bytes(addr.as_bytes());
+                }
+            }
         }
         let mut out = Writer { buf: Vec::with_capacity(b.buf.len() + 20) };
         out.buf.extend_from_slice(SNAPSHOT_MAGIC);
@@ -269,8 +294,21 @@ impl KvStore {
         for _ in 0..n {
             last_used.push((r.varint()?, r.varint()?));
         }
+        let members = match r.u8()? {
+            0 => None,
+            1 => {
+                let mut m = BTreeMap::new();
+                for _ in 0..r.count(2)? {
+                    let id = r.varint()?;
+                    m.insert(id, r.string()?);
+                }
+                Some(m)
+            }
+            t => return Err(format!("bad members tag {t}")),
+        };
         let kv = KvStore {
             data: data.into_iter().collect(),
+            members,
             sessions: sessions.into_iter().collect(),
             last_used: last_used.into_iter().collect(),
             clock,
@@ -359,6 +397,7 @@ mod tests {
             kv.apply_at(i % 7, i, i * 10, &cmd);
         }
         kv.apply_at(9, 1, 600, &Command::Delete { key: "key-3".into() });
+        kv.set_members([(1, "127.0.0.1:7001".to_string()), (4, String::new())].into());
         kv
     }
 

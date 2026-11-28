@@ -33,7 +33,9 @@
 
 use crate::kv::Command;
 use crate::linearizability::{self, Op, OpKind, Outcome};
-use crate::raft::{Bugs, Config, Envelope, Index, Message, NodeId, Payload, RaftNode, ReadOutcome, Role, Term};
+use crate::raft::{
+    Bugs, ConfChange, Config, Envelope, Index, Message, NodeId, Payload, RaftNode, ReadOutcome, Role, Term,
+};
 use crate::storage::MemDisk;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -93,6 +95,12 @@ pub struct SimConfig {
     /// Most snapshot bytes per InstallSnapshot message. Small values split
     /// even the simulator's small maps into many chunks.
     pub snapshot_chunk: usize,
+    /// The cluster starts with nodes 1..=initial_members; the others are
+    /// running but not members until a membership change adds them.
+    pub initial_members: usize,
+    /// Chance per tick (during chaos) that an operator asks the leader to add
+    /// or remove a node.
+    pub change_rate: f64,
     /// Deliberate bugs to switch on (for testing the checks).
     pub bugs: Bugs,
 }
@@ -130,7 +138,18 @@ impl SimConfig {
             check_quorum: !seed.is_multiple_of(3),
             read_index: !seed.is_multiple_of(5),
             snapshot_chunk: [16, 64, 1 << 20][(seed / 7 % 3) as usize],
+            initial_members: 0,
+            change_rate: 0.0,
         }
+        .with_membership_changes(matches!(seed % 4, 1 | 2))
+    }
+
+    /// Start with about two thirds of the nodes as members and add and remove
+    /// nodes during the chaos half (or, with `false`, all members, no changes).
+    pub fn with_membership_changes(mut self, on: bool) -> Self {
+        self.initial_members = if on { self.nodes - self.nodes / 3 } else { self.nodes };
+        self.change_rate = if on { 0.004 } else { 0.0 };
+        self
     }
 }
 
@@ -155,6 +174,8 @@ pub struct SimReport {
     pub ops_ok: u64,
     /// Gets answered by ReadIndex, without a log entry.
     pub index_reads: u64,
+    /// Membership changes (config entries) committed.
+    pub config_changes: u64,
     /// Client operations that timed out (outcome unknown).
     pub ops_unknown: u64,
     /// Times a client re-sent a request after a timeout or a redirect.
@@ -194,6 +215,7 @@ impl SimReport {
             applies_checked: 0,
             ops_ok: 0,
             index_reads: 0,
+            config_changes: 0,
             ops_unknown: 0,
             retries: 0,
             crashes: 0,
@@ -286,6 +308,7 @@ pub struct Sim {
     pending_reads: Vec<BTreeMap<u64, (ClientId, u64)>>,
     next_read: u64,
     index_reads: u64,
+    config_changes: u64,
     clients: Vec<Client>,
     /// Every client operation, in the order they were started.
     history: Vec<Op>,
@@ -305,10 +328,11 @@ impl Sim {
     pub fn new(cfg: SimConfig) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
         let ids: Vec<NodeId> = (1..=cfg.nodes as NodeId).collect();
+        let members: Vec<NodeId> = (1..=cfg.initial_members.clamp(1, cfg.nodes) as NodeId).collect();
         let configs: Vec<Config> = ids
             .iter()
             .map(|&id| {
-                let mut c = Config::new(id, ids.clone(), rng.gen());
+                let mut c = Config::new(id, members.clone(), rng.gen());
                 c.bugs = cfg.bugs.clone();
                 c.snapshot_every = cfg.snapshot_every;
                 c.session_ttl = cfg.session_ttl;
@@ -338,6 +362,7 @@ impl Sim {
             pending_reads: vec![BTreeMap::new(); cfg.nodes],
             next_read: 0,
             index_reads: 0,
+            config_changes: 0,
             up: vec![true; cfg.nodes],
             restart_at: vec![u64::MAX; cfg.nodes],
             configs,
@@ -388,6 +413,7 @@ impl Sim {
             applies_checked: self.applies_checked,
             ops_ok: answered,
             index_reads: self.index_reads,
+            config_changes: self.config_changes,
             ops_unknown: self.history.len() as u64 - answered,
             retries: self.retries,
             crashes: self.crashes,
@@ -434,6 +460,11 @@ impl Sim {
             if !self.up[i] && (self.now >= self.restart_at[i] || self.calm()) {
                 self.restart(i);
             }
+        }
+
+        // 2b. Maybe ask the leader for a membership change (chaos only).
+        if !self.calm() && self.cfg.change_rate > 0.0 && self.rng.gen_bool(self.cfg.change_rate) {
+            self.change_membership();
         }
 
         // 3. Clients start new requests and retry old ones.
@@ -545,6 +576,33 @@ impl Sim {
         self.last_role[i] = (self.nodes[i].role(), self.nodes[i].term());
         let (id, term) = (self.nodes[i].id(), self.nodes[i].term());
         self.log(|| format!("node {id} restarted from disk (term {term})"));
+    }
+
+    /// An operator asks a node that thinks it leads to add a node that isn't
+    /// a member, or remove one that is. The leader may refuse (another change
+    /// is in progress); then nothing happens.
+    fn change_membership(&mut self) {
+        let leaders: Vec<usize> =
+            (0..self.nodes.len()).filter(|&i| self.up[i] && self.nodes[i].role() == Role::Leader).collect();
+        if leaders.is_empty() {
+            return;
+        }
+        let i = leaders[self.rng.gen_range(0..leaders.len())];
+        let members: Vec<NodeId> = self.nodes[i].members().keys().copied().collect();
+        let others: Vec<NodeId> = (1..=self.nodes.len() as NodeId).filter(|n| !members.contains(n)).collect();
+        let add = !others.is_empty() && (members.len() == 1 || self.rng.gen_bool(0.5));
+        let change = if add {
+            ConfChange::Add { id: others[self.rng.gen_range(0..others.len())], addr: String::new() }
+        } else {
+            ConfChange::Remove { id: members[self.rng.gen_range(0..members.len())] }
+        };
+        let (id, text) = (self.nodes[i].id(), format!("{change:?}"));
+        let result = self.nodes[i].propose_change(change);
+        self.log(|| format!("operator asks node {id}: {text} -> {result:?}"));
+        if self.maybe_crash_mid_step(i) {
+            return;
+        }
+        self.collect(i);
     }
 
     // ----- The server side: what a node does with a client request -------
@@ -772,6 +830,11 @@ impl Sim {
             self.node_applied[i] = a.index;
             match self.applied_log.get(&a.index) {
                 None => {
+                    if let Payload::Config { members } = &a.payload {
+                        self.config_changes += 1;
+                        let ids: Vec<&NodeId> = members.keys().collect();
+                        self.log(|| format!("members are now {ids:?} (index {})", a.index));
+                    }
                     self.applied_log.insert(a.index, (a.term, a.payload.clone(), id));
                 }
                 Some((term, payload, first)) => {
@@ -830,8 +893,27 @@ impl Sim {
         if !self.violations.is_empty() {
             return None;
         }
-        let leaders: Vec<usize> = (0..self.nodes.len()).filter(|&i| self.nodes[i].role() == Role::Leader).collect();
+        // Only the members count: a node that was removed (or never added)
+        // may be anywhere, as long as it doesn't disturb the members.
+        let leaders: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| self.nodes[i].role() == Role::Leader && self.nodes[i].is_voter())
+            .collect();
         if leaders.len() != 1 {
+            if self.cfg.verbose {
+                for n in &self.nodes {
+                    let members: Vec<&NodeId> = n.members().keys().collect();
+                    let committed = n.committed_members().is_some();
+                    println!(
+                        "  node {}: {:?} term {} members {members:?} (committed: {committed}), log up to {} (term {}), commit {}",
+                        n.id(),
+                        n.role(),
+                        n.term(),
+                        n.last_index(),
+                        n.last_term(),
+                        n.commit_index()
+                    );
+                }
+            }
             self.violate(format!(
                 "after {} calm ticks there are {} leaders, expected exactly 1",
                 self.cfg.calm_ticks,
@@ -841,9 +923,17 @@ impl Sim {
         }
         let l = &self.nodes[leaders[0]];
         let (leader, term, last) = (l.id(), l.term(), l.last_index());
+        let members = l.members().clone();
         let mut problems = Vec::new();
-        for n in &self.nodes {
-            if n.term() != term || n.leader() != Some(leader) {
+        for n in self.nodes.iter().filter(|n| members.contains_key(&n.id())) {
+            if n.members() != &members {
+                problems.push(format!(
+                    "after calm: node {} has members {:?}, the leader {:?}",
+                    n.id(),
+                    n.members(),
+                    members
+                ));
+            } else if n.term() != term || n.leader() != Some(leader) {
                 problems.push(format!(
                     "after calm: node {} is in term {} following {:?}, but node {leader} leads term {term}",
                     n.id(),

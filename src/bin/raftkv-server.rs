@@ -2,12 +2,21 @@
 //!
 //!     raftkv-server --id 1 --peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 --data data/n1
 //!
+//! To grow a running cluster, start the new node with `--join` and the
+//! existing cluster plus itself in `--peers`, then add it with
+//! `raftkv-cli add-node 4 127.0.0.1:7004`. It catches up first and only then
+//! becomes a voting member. `raftkv-cli remove-node N` takes a node out.
+//!
 //! Every node listens on one port for both peers and clients (by default its own
 //! address from `--peers`; override with `--listen`). A connection that starts
 //! with `{"peer":N}` is node N; anything else is a client.
 //!
-//! A peer connection is only accepted from a member of the cluster, and every
-//! message on it must come from that member and be addressed to this node. With
+//! A peer connection is only accepted from a node this one knows of (from
+//! `--peers` or a membership change), and every message on it must come from
+//! that node and be addressed to this one. The exception: while this node
+//! isn't a member yet (it's waiting to be added) or has no leader, a node it
+//! hasn't heard of is let in too, because that may be a newly added member
+//! that has become leader. With
 //! `--cluster-token` (or the `RAFTKV_CLUSTER_TOKEN` environment variable, which
 //! keeps it out of the process list), a peer must also present the same token.
 //! That stops a stray or mistaken process from joining in, not a determined
@@ -34,12 +43,12 @@
 
 use raftkv::kv::Command;
 use raftkv::protocol::{Call, Request, Response, Status};
-use raftkv::raft::{Config, Envelope, Index, NodeId, RaftNode, ReadOutcome, Role, Term};
+use raftkv::raft::{ConfChange, Config, Envelope, Index, NodeId, RaftNode, ReadOutcome, Role, Term};
 use raftkv::storage::FileDisk;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
@@ -73,19 +82,31 @@ struct Hello {
     /// The shared cluster token, if the cluster uses one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     token: Option<String>,
+    /// Where the sender can be reached. A node that has only just been added
+    /// may not have this sender in its config yet, but it still has to answer
+    /// it (a new leader, say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    addr: Option<String>,
 }
 
 /// What this node needs to know to decide whether to trust a peer connection.
 struct PeerCheck {
     id: NodeId,
-    members: Vec<NodeId>,
+    /// Every node this one knows of: those in `--peers`, plus any that
+    /// membership changes have added (and nodes being added, on a leader).
+    known: RwLock<BTreeSet<NodeId>>,
+    /// Let in nodes not in `known` (see the top of this file).
+    open: std::sync::atomic::AtomicBool,
+    /// Addresses peers gave in their hello.
+    heard: RwLock<BTreeMap<NodeId, String>>,
     token: Option<String>,
 }
 
 impl PeerCheck {
     /// Why a peer's hello is refused, if it is.
     fn refuse(&self, hello: &Hello) -> Option<String> {
-        if hello.peer == self.id || !self.members.contains(&hello.peer) {
+        let open = self.open.load(std::sync::atomic::Ordering::Relaxed);
+        if hello.peer == self.id || !(open || self.known.read().unwrap().contains(&hello.peer)) {
             return Some(format!("node {} is not another member of this cluster", hello.peer));
         }
         match (&self.token, &hello.token) {
@@ -114,13 +135,16 @@ struct Args {
     check_quorum: bool,
     /// Answer gets with ReadIndex (true, the default) or through the log.
     read_index: bool,
+    /// Start as a node waiting to be added to an existing cluster: `--peers`
+    /// lists that cluster (and this node), but this node isn't a member yet.
+    join: bool,
 }
 
 fn usage(err: &str) -> ! {
     if !err.is_empty() {
         eprintln!("error: {err}");
     }
-    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR] [--snapshot-every N] [--snapshot-chunk BYTES] [--request-timeout-ms N] [--cluster-token TOKEN] [--no-pre-vote] [--no-check-quorum] [--read-path index|log]");
+    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR] [--snapshot-every N] [--snapshot-chunk BYTES] [--request-timeout-ms N] [--cluster-token TOKEN] [--no-pre-vote] [--no-check-quorum] [--read-path index|log] [--join]");
     std::process::exit(2);
 }
 
@@ -129,7 +153,7 @@ fn parse_args() -> Args {
     let mut snapshot_every = 10_000u64;
     let mut snapshot_chunk = 1usize << 20;
     let mut request_timeout = Duration::from_secs(5);
-    let (mut pre_vote, mut check_quorum, mut read_index) = (true, true, true);
+    let (mut pre_vote, mut check_quorum, mut read_index, mut join) = (true, true, true, false);
     let mut cluster_token = std::env::var("RAFTKV_CLUSTER_TOKEN").ok().filter(|t| !t.is_empty());
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -161,6 +185,7 @@ fn parse_args() -> Args {
             "--cluster-token" => cluster_token = Some(value()),
             "--no-pre-vote" => pre_vote = false,
             "--no-check-quorum" => check_quorum = false,
+            "--join" => join = true,
             "--read-path" => {
                 read_index = match value().as_str() {
                     "index" => true,
@@ -189,6 +214,7 @@ fn parse_args() -> Args {
         pre_vote,
         check_quorum,
         read_index,
+        join,
     }
 }
 
@@ -216,7 +242,13 @@ async fn main() -> std::io::Result<()> {
     let id = args.id;
     let disk = FileDisk::open(&args.data)?;
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 ^ id;
-    let mut cfg = Config::new(id, args.peers.keys().copied().collect(), seed);
+    // A joining node starts with the existing cluster as its config, which
+    // doesn't include it: it won't stand for election, just wait for the
+    // leader to add it. Once any membership change is in its log (or its
+    // snapshot), that's what it goes by, whatever `--peers` says.
+    let initial = args.peers.keys().copied().filter(|&n| !args.join || n != id).collect();
+    let mut cfg = Config::new(id, initial, seed);
+    cfg.addrs = args.peers.clone();
     cfg.snapshot_every = args.snapshot_every;
     cfg.snapshot_chunk = args.snapshot_chunk;
     cfg.pre_vote = args.pre_vote;
@@ -236,25 +268,107 @@ async fn main() -> std::io::Result<()> {
     let (clients_tx, clients_rx) = mpsc::channel::<ClientRequest>(CLIENT_QUEUE);
     let inbox = Inbox { peers: peers_tx, clients: clients_tx };
 
-    // One sender task per peer.
-    let mut outboxes = BTreeMap::new();
-    for (&peer, addr) in &args.peers {
-        if peer != id {
-            let (tx, rx) = mpsc::channel::<Envelope>(10_000);
-            outboxes.insert(peer, tx);
-            tokio::spawn(peer_sender(id, args.cluster_token.clone(), addr.clone(), rx));
-        }
-    }
-
     let listen = args.listen.clone().unwrap_or_else(|| args.peers[&id].clone());
     let listener = TcpListener::bind(&listen).await?;
     log(id, format!("listening on {listen}"));
-    let check =
-        Arc::new(PeerCheck { id, members: args.peers.keys().copied().collect(), token: args.cluster_token.clone() });
-    tokio::spawn(accept_loop(listener, inbox, check));
+    let known = RwLock::new(args.peers.keys().copied().collect());
+    let open = std::sync::atomic::AtomicBool::new(true);
+    let heard = RwLock::new(BTreeMap::new());
+    let check = Arc::new(PeerCheck { id, known, open, heard, token: args.cluster_token.clone() });
+    tokio::spawn(accept_loop(listener, inbox, check.clone()));
 
-    driver(node, peers_rx, clients_rx, outboxes, args.peers, args.request_timeout, args.read_index).await;
+    let (my_addr, token) = (args.peers[&id].clone(), args.cluster_token.clone());
+    let mut peers = Peers { me: id, my_addr, token, senders: BTreeMap::new(), check, addrs: args.peers };
+    peers.update(&node);
+    driver(node, peers_rx, clients_rx, peers, args.request_timeout, args.read_index).await;
     Ok(())
+}
+
+/// The sender tasks, one per node we send to, kept in step with the Raft
+/// node's config as members come and go.
+struct Peers {
+    me: NodeId,
+    /// This node's address, as the others know it.
+    my_addr: String,
+    token: Option<String>,
+    senders: BTreeMap<NodeId, (String, mpsc::Sender<Envelope>)>,
+    check: Arc<PeerCheck>,
+    /// Addresses from `--peers`.
+    addrs: BTreeMap<NodeId, String>,
+}
+
+impl Peers {
+    /// Start a sender for each new peer and stop those for peers that are
+    /// gone (dropping the channel ends its task).
+    fn update(&mut self, node: &RaftNode) {
+        let open = !node.is_voter() || node.leader().is_none();
+        self.check.open.store(open, std::sync::atomic::Ordering::Relaxed);
+        let mut wanted: BTreeMap<NodeId, String> =
+            node.peer_addrs().into_iter().filter(|(_, a)| !a.is_empty()).collect();
+        // Answers go to the leader even if this node's config doesn't list it
+        // yet (this node is catching up, or was just added).
+        if let Some(l) = node.leader().filter(|&l| l != self.me && !wanted.contains_key(&l)) {
+            if let Some(addr) = self.addr(node, l) {
+                wanted.insert(l, addr);
+            }
+        }
+        if wanted.len() == self.senders.len()
+            && wanted.iter().all(|(p, a)| self.senders.get(p).is_some_and(|s| &s.0 == a))
+        {
+            return;
+        }
+        self.senders.retain(|p, s| wanted.get(p) == Some(&s.0));
+        for (p, addr) in wanted {
+            if !self.senders.contains_key(&p) {
+                let (tx, rx) = mpsc::channel::<Envelope>(10_000);
+                let hello = Hello { peer: self.me, token: self.token.clone(), addr: Some(self.my_addr.clone()) };
+                tokio::spawn(peer_sender(hello, addr.clone(), rx));
+                self.senders.insert(p, (addr, tx));
+            }
+        }
+        let mut known = self.check.known.write().unwrap();
+        known.extend(self.senders.keys().copied());
+        known.extend(node.members().keys().copied());
+    }
+
+    fn send(&self, env: Envelope) {
+        if let Some((_, tx)) = self.senders.get(&env.to) {
+            let _ = tx.try_send(env); // A full queue drops the message; Raft re-sends.
+        }
+    }
+
+    /// The address of node `id`, for redirecting clients to it.
+    fn addr(&self, node: &RaftNode, id: NodeId) -> Option<String> {
+        let known = node.members().get(&id).or_else(|| self.addrs.get(&id)).filter(|a| !a.is_empty()).cloned();
+        known.or_else(|| self.check.heard.read().unwrap().get(&id).cloned())
+    }
+
+    /// Where the leader is, if this node knows and it isn't this node.
+    fn leader(&self, node: &RaftNode) -> Option<String> {
+        node.leader().filter(|&l| l != self.me).and_then(|l| self.addr(node, l))
+    }
+}
+
+/// A membership change waiting to be committed.
+struct PendingChange {
+    change: ConfChange,
+    deadline: Instant,
+    reply: oneshot::Sender<Response>,
+}
+
+impl PendingChange {
+    /// Done once a committed config has (or no longer has) the node.
+    fn done(&self, node: &RaftNode) -> bool {
+        let Some(members) = node.committed_members() else { return false };
+        match &self.change {
+            ConfChange::Add { id, .. } => members.contains_key(id),
+            ConfChange::Remove { id } => !members.contains_key(id),
+        }
+    }
+}
+
+fn describe(members: &BTreeMap<NodeId, String>) -> String {
+    members.iter().map(|(id, a)| format!("{id}={a}")).collect::<Vec<_>>().join(",")
 }
 
 /// The one task that owns the Raft node.
@@ -262,8 +376,7 @@ async fn driver(
     mut node: RaftNode,
     mut peer_msgs: mpsc::Receiver<Envelope>,
     mut requests: mpsc::Receiver<ClientRequest>,
-    outboxes: BTreeMap<NodeId, mpsc::Sender<Envelope>>,
-    addrs: BTreeMap<NodeId, String>,
+    mut peers: Peers,
     request_timeout: Duration,
     read_index: bool,
 ) {
@@ -278,7 +391,9 @@ async fn driver(
     // goes up, so the deadlines are in order too).
     let mut reads: BTreeMap<u64, (Instant, oneshot::Sender<Response>)> = BTreeMap::new();
     let mut next_read = 0u64;
+    let mut changes: Vec<PendingChange> = Vec::new();
     let mut last_role = (node.role(), node.term());
+    let mut last_members = node.members().clone();
 
     loop {
         // 1. Wait for something to happen, then grab everything else that's
@@ -310,6 +425,23 @@ async fn driver(
             node.step(env);
         }
         for ClientRequest { call, reply } in reqs {
+            let change = match &call.req {
+                Request::AddNode { id, addr } => Some(ConfChange::Add { id: *id, addr: addr.clone() }),
+                Request::RemoveNode { id } => Some(ConfChange::Remove { id: *id }),
+                _ => None,
+            };
+            if let Some(change) = change {
+                match node.propose_change(change.clone()) {
+                    Ok(()) => changes.push(PendingChange { change, deadline: Instant::now() + request_timeout, reply }),
+                    Err(_) if node.role() != Role::Leader => {
+                        let _ = reply.send(Response::NotLeader { leader: peers.leader(&node) });
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Response::Error(e));
+                    }
+                }
+                continue;
+            }
             match call.req.into_command() {
                 None => {
                     let _ = reply.send(Response::Status(status(&node)));
@@ -321,8 +453,7 @@ async fn driver(
                     if node.read(next_read, key) {
                         reads.insert(next_read, (Instant::now() + request_timeout, reply));
                     } else {
-                        let leader = node.leader().filter(|&l| l != id).and_then(|l| addrs.get(&l).cloned());
-                        let _ = reply.send(Response::NotLeader { leader });
+                        let _ = reply.send(Response::NotLeader { leader: peers.leader(&node) });
                     }
                 }
                 Some(cmd) => match node.propose_at(call.client, call.seq, cmd, now_ms()) {
@@ -330,8 +461,7 @@ async fn driver(
                         waiting.insert(index, (term, Instant::now() + request_timeout, reply));
                     }
                     None => {
-                        let leader = node.leader().filter(|&l| l != id).and_then(|l| addrs.get(&l).cloned());
-                        let _ = reply.send(Response::NotLeader { leader });
+                        let _ = reply.send(Response::NotLeader { leader: peers.leader(&node) });
                     }
                 },
             }
@@ -339,10 +469,9 @@ async fn driver(
 
         // 3. fsync once for the whole batch, then let messages out.
         let messages = tokio::task::block_in_place(|| node.take_messages());
+        peers.update(&node); // Members may have come or gone.
         for env in messages {
-            if let Some(tx) = outboxes.get(&env.to) {
-                let _ = tx.try_send(env); // A full queue drops the message; Raft re-sends.
-            }
+            peers.send(env);
         }
 
         // 4. Answer clients whose commands have now been applied.
@@ -361,9 +490,7 @@ async fn driver(
             if let Some((_, reply)) = reads.remove(&done.ctx) {
                 let resp = match done.outcome {
                     ReadOutcome::Value(v) => Response::Value(v),
-                    ReadOutcome::NotLeader => Response::NotLeader {
-                        leader: node.leader().filter(|&l| l != id).and_then(|l| addrs.get(&l).cloned()),
-                    },
+                    ReadOutcome::NotLeader => Response::NotLeader { leader: peers.leader(&node) },
                 };
                 let _ = reply.send(resp);
             }
@@ -386,7 +513,7 @@ async fn driver(
         // leaving them hanging. If an entry does commit later anyway, the retry
         // gets its saved answer instead of running it twice.
         if node.role() != Role::Leader && !waiting.is_empty() {
-            let leader = node.leader().filter(|&l| l != id).and_then(|l| addrs.get(&l).cloned());
+            let leader = peers.leader(&node);
             for (_, (_, _, reply)) in std::mem::take(&mut waiting) {
                 let _ = reply.send(Response::NotLeader { leader: leader.clone() });
             }
@@ -410,6 +537,28 @@ async fn driver(
             }
             let (_, reply) = entry.remove();
             let _ = reply.send(Response::Error("timed out confirming leadership for the read; retry".into()));
+        }
+
+        // Membership changes: answer the ones now committed, send the rest
+        // to the leader if this node no longer is it, and give up on any that
+        // took too long (an added node that never caught up, say).
+        let mut still = Vec::new();
+        for c in changes.drain(..) {
+            if c.done(&node) {
+                let _ = c.reply.send(Response::Value(Some(describe(node.members()))));
+            } else if node.role() != Role::Leader {
+                let _ = c.reply.send(Response::NotLeader { leader: peers.leader(&node) });
+            } else if c.deadline <= now {
+                let msg = format!("membership change {:?} not done in time; retry", c.change);
+                let _ = c.reply.send(Response::Error(msg));
+            } else {
+                still.push(c);
+            }
+        }
+        changes = still;
+        if node.members() != &last_members {
+            last_members = node.members().clone();
+            log(id, format!("members are now {}", describe(&last_members)));
         }
 
         if (node.role(), node.term()) != last_role {
@@ -439,12 +588,16 @@ fn status(node: &RaftNode) -> Status {
         last_applied: node.last_applied(),
         last_log_index: node.last_index(),
         snapshot_index: node.snapshot_index(),
+        members: node.members().clone(),
+        members_committed: node.committed_members().is_some(),
+        learners: node.learners().keys().copied().collect(),
     }
 }
 
 /// Keep a connection open to one peer and stream it messages. If the link is
 /// down, messages are dropped (Raft re-sends what matters) and we reconnect.
-async fn peer_sender(me: NodeId, token: Option<String>, addr: String, mut rx: mpsc::Receiver<Envelope>) {
+async fn peer_sender(hello: Hello, addr: String, mut rx: mpsc::Receiver<Envelope>) {
+    let hello = serde_json::to_string(&hello).unwrap() + "\n";
     loop {
         // Cap the connect time: a dead peer can otherwise hold this up for
         // seconds, and a restarted peer would miss heartbeats meanwhile.
@@ -453,7 +606,6 @@ async fn peer_sender(me: NodeId, token: Option<String>, addr: String, mut rx: mp
             Ok(sock) => {
                 let _ = sock.set_nodelay(true);
                 let mut w = BufWriter::new(sock);
-                let hello = serde_json::to_string(&Hello { peer: me, token: token.clone() }).unwrap() + "\n";
                 if w.write_all(hello.as_bytes()).await.is_err() {
                     continue;
                 }
@@ -546,6 +698,9 @@ async fn handle_connection(
         if let Some(why) = check.refuse(&hello) {
             log(check.id, format!("refused a peer connection: {why}"));
             return;
+        }
+        if let Some(addr) = hello.addr.clone().filter(|a| !a.is_empty()) {
+            check.heard.write().unwrap().insert(hello.peer, addr);
         }
         while let Ok(Some(line)) = read_line(&mut r, MAX_PEER_LINE).await {
             let Ok(env) = serde_json::from_str::<Envelope>(&line) else { return };
