@@ -3,7 +3,7 @@
 A linearizable, fault-tolerant key-value store in Rust, built from scratch on the
 [Raft consensus algorithm](https://raft.github.io/raft.pdf). There is no consensus library;
 leader election, log replication, snapshots, durable storage, the network layer, and the
-testing infrastructure are all implemented here, in about 4,000 lines.
+testing infrastructure are all implemented here, in about 4,700 lines.
 
 The core Raft implementation is a pure state machine with no I/O. That lets the exact same code
 run in a **deterministic simulator**, where it has been tested against more than 100,000 randomized
@@ -18,10 +18,12 @@ fault scenarios with a **linearizability checker**, and in a real **tokio/TCP cl
 - **Exactly-once semantics:** clients number their requests, and the state machine deduplicates
   retries and network duplicates (Raft dissertation, section 6.3).
 - **Deterministic simulation testing:** a single seed controls message loss, duplication, delay and
-  reordering, network partitions, node crashes and restarts, and client behaviour. Any failure
-  replays exactly.
-- **Durability:** a checksummed write-ahead log with group commit and torn-write recovery. No
-  acknowledged write is lost to `kill -9`.
+  reordering, network partitions, node crashes (including mid-step crashes that lose unsynced writes)
+  and restarts, and client behaviour. Any failure replays exactly.
+- **Durability:** a checksummed write-ahead log with group commit, torn-write recovery and background
+  compaction. No acknowledged write is lost to `kill -9`.
+- **Bounded resources:** bounded queues with peer traffic first, capped client connections and request
+  sizes, and client sessions that expire deterministically by leader timestamps in the log.
 - **Leader failover in about 430 ms** under load, with zero lost writes.
 - **Benchmarked against etcd** on the same hardware, using the same load generator.
 
@@ -35,7 +37,7 @@ fault scenarios with a **linearizability checker**, and in a real **tokio/TCP cl
    +---------------------v----------------------+
    |               raftkv-server                |     one process per node
    |                                            |
-   |   connection tasks --> event channel       |
+   |   connection tasks --> 2 bounded queues    |
    |                            |               |
    |                     +------v------+        |
    |      10 ms tick --> |  RaftNode   | -----> peer sender tasks --> other nodes
@@ -60,25 +62,28 @@ fault scenarios with a **linearizability checker**, and in a real **tokio/TCP cl
 
 ## Correctness testing
 
-`cargo test` runs 40 tests, including:
+`cargo test` runs 56 tests, including:
 
 | Test | What it checks |
 |---|---|
 | Crash recovery | 8 clients write while the single-node server is `kill -9`ed five times; every acknowledged write must survive. |
 | Election safety | 10,000 seeded simulations on lossy, partitioned networks: never two leaders in a term, and a single stable leader once the network heals. |
 | State machine safety | 10,000 seeds: every apply on every node is cross-checked, so no two nodes ever apply different commands at the same index. |
-| Linearizability | 10,000 seeds with loss, duplication, partitions, crashes and restarts: the full client history must be linearizable. |
+| Linearizability | 10,000 seeds with loss, duplication, partitions, crashes (some mid-step, losing unsynced writes) and restarts: the full client history must be linearizable. |
 | Failover | 3 real server processes under load; the leader is force-killed. Writes must resume quickly and every acknowledged write must read back. |
 | Snapshots | 10,000 seeds snapshotting every 1-50 entries, plus a real cluster where a node that missed 20,000 writes catches up by snapshot (in under a second). |
+| Hardening | Real processes: a leader that steps down answers waiting clients at once; a cut-off leader times requests out; forged peer connections are refused; oversized requests are refused; nodes compacting every 200 entries survive `kill -9` under load. Simulated: client sessions expire safely. |
 
 **The checks are themselves tested.** The simulator can switch on deliberately planted bugs
-(double voting, skipping the log-matching check, stale local reads, ignoring snapshot data), and the
-test suite asserts that each one is caught.
+(double voting, skipping the log-matching check, stale local reads, ignoring snapshot data, sending
+messages before the disk is synced, a session lifetime too short to be safe), and the test suite
+asserts that each one is caught.
 
 Beyond the test suite, 110,000 simulated seeds were run from the command line with no violations:
-over 15 million client operations checked and over 360,000 node crashes.
+11.8 million client operations checked, 786,698 node crashes (471,869 of them mid-step), and 7,725
+client sessions expired.
 
-### Bugs found by the simulator
+### Bugs found by testing
 
 Testing found real bugs during development. These are written up in [`docs/`](docs/):
 
@@ -90,6 +95,9 @@ Testing found real bugs during development. These are written up in [`docs/`](do
   lose a committed write. Fixed by tracking the durable index separately.
 - **Liveness:** with message delays longer than the election timeout, lagging nodes kept forcing
   elections. Diagnosed by replaying the failing seed.
+- **Reused request number:** after a timeout, the cluster client gave its next request the same number.
+  If the timed-out request had run, the next one was taken for a retry: it got the old answer and never
+  ran. Found in the Phase 7 review and fixed, with a regression test.
 
 ## Benchmarks
 
@@ -167,8 +175,19 @@ cargo run --release --bin raftkv-sim -- --seed 1 --bug-stale-reads --verbose   #
 On Windows, `scripts/failover-demo.ps1` runs the failover demo above, and `scripts/benchmark.ps1`
 reproduces the benchmark table (pass `-Etcd path\to\etcd.exe` to include etcd).
 
-A `Dockerfile` and a 3-node `docker-compose.yml` are included (`docker compose up -d --build`); these
-have not yet been tested.
+A `Dockerfile` and a 3-node `docker-compose.yml` are included and tested (election, reads and writes,
+a force-killed leader under load, and restarts from the data volumes):
+
+```sh
+docker compose up -d --build
+docker compose run --rm cli status
+docker compose run --rm cli put color blue
+docker compose down -v
+```
+
+Inside Compose the nodes know each other as `n1:7000` to `n3:7000`, and "not the leader" replies name
+those addresses, so use the `cli` and `bench` services (which run on the same network) rather than a
+client on the host.
 
 ## Server options
 
@@ -179,6 +198,11 @@ have not yet been tested.
 | `--listen HOST:PORT` | Address to bind | this node's address in `--peers` |
 | `--data DIR` | Where the Raft log and snapshots are stored | `data/n<id>` |
 | `--snapshot-every N` | Snapshot and compact after N applied entries | 10,000 |
+| `--request-timeout-ms N` | Give up on a request whose entry hasn't committed after N ms (the client retries safely) | 5,000 |
+| `--cluster-token TOKEN` | Shared secret peers must present (or set `RAFTKV_CLUSTER_TOKEN`, which keeps it out of the process list) | none |
+
+Client sessions (which stop retries running twice) expire after an hour unused, by leader timestamps
+written into the log, so every node expires the same ones.
 
 ## Client protocol
 
@@ -229,6 +253,7 @@ added, how it was tested, and what went wrong along the way:
 4. [Linearizability checking and fault injection](docs/phase-4.md)
 5. [Networked cluster and failover](docs/phase-5.md)
 6. [Snapshots, compaction and benchmarks](docs/phase-6.md)
+7. [Hardening: crash testing, bounded resources, peer checks, Docker](docs/phase-7.md)
 
 ## Limitations and future work
 
@@ -239,5 +264,12 @@ added, how it was tested, and what went wrong along the way:
 - **No pre-vote.** A node that rejoins after a partition can force an unnecessary election.
 - **Single Raft group.** Sharding the keyspace across multiple Raft groups would scale writes.
 - **Snapshots are sent in one message**, and the state machine is serialized as JSON. That suits small
-  datasets; large ones would need chunked transfer and a compact binary format.
-- **Client sessions are never expired**, so the deduplication table grows with the number of distinct clients.
+  datasets; large ones would need chunked transfer and a compact binary format. Compaction writes its
+  file in the background, but serializing the map still pauses the node (about 100 ms at a million keys).
+- **No client authentication or encryption.** The cluster token only keeps stray processes from posing as
+  peers.
+- **Session expiry trusts leader clocks** to agree to within much less than the session lifetime (an hour).
+
+## License
+
+MIT; see [LICENSE](LICENSE).
