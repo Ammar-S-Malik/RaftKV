@@ -5,16 +5,22 @@
 //!     raftkv-sim --start 5000 --seeds 100
 //!     raftkv-sim --seed 42 --verbose  replay one seed and print what happened
 //!     raftkv-sim --bug-vote-twice     turn on a deliberate bug to watch it get caught
+//!     raftkv-sim --bug-skip-log-check another deliberate bug: followers accept mismatched logs
 
+use raftkv::raft::Bugs;
 use raftkv::sim::{run_seeds, Sim, SimConfig};
 
 fn usage() -> ! {
-    eprintln!("usage: raftkv-sim [--seeds N] [--start S] [--seed S [--verbose]] [--bug-vote-twice]");
+    eprintln!(
+        "usage: raftkv-sim [--seeds N] [--start S] [--seed S [--verbose]] \
+         [--bug-vote-twice] [--bug-skip-log-check]"
+    );
     std::process::exit(2);
 }
 
 fn main() {
-    let (mut seeds, mut start, mut one, mut verbose, mut bug) = (1000u64, 0u64, None, false, false);
+    let (mut seeds, mut start, mut one, mut verbose) = (1000u64, 0u64, None, false);
+    let mut bugs = Bugs::default();
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut num = || it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or_else(|| usage());
@@ -23,13 +29,14 @@ fn main() {
             "--start" => start = num(),
             "--seed" => one = Some(num()),
             "--verbose" | "-v" => verbose = true,
-            "--bug-vote-twice" => bug = true,
+            "--bug-vote-twice" => bugs.vote_twice = true,
+            "--bug-skip-log-check" => bugs.skip_log_check = true,
             _ => usage(),
         }
     }
     let make = |seed| {
         let mut c = SimConfig::random(seed);
-        c.bugs.vote_twice = bug;
+        c.bugs = bugs.clone();
         c
     };
 
@@ -46,8 +53,15 @@ fn main() {
         );
         let r = Sim::new(cfg).run();
         println!(
-            "{} leaders elected, highest term {}, final leader {:?}, {} messages, trace {:016x}",
-            r.terms_with_leader, r.highest_term, r.final_leader, r.messages_delivered, r.trace_hash
+            "{} leaders elected, highest term {}, final leader {:?}, {} commands accepted, \
+             {} entries committed, {} messages, trace {:016x}",
+            r.terms_with_leader,
+            r.highest_term,
+            r.final_leader,
+            r.proposals,
+            r.committed,
+            r.messages_delivered,
+            r.trace_hash
         );
         if r.passed() {
             println!("PASS");
@@ -64,8 +78,11 @@ fn main() {
     let reports = run_seeds(start..start + seeds, make);
     let failed: Vec<_> = reports.iter().filter(|r| !r.passed()).collect();
     let terms: usize = reports.iter().map(|r| r.terms_with_leader).sum();
+    let committed: u64 = reports.iter().map(|r| r.committed).sum();
+    let applies: u64 = reports.iter().map(|r| r.applies_checked).sum();
     println!(
-        "{seeds} seeds in {:.1}s: {} passed, {} failed, {terms} elected terms checked",
+        "{seeds} seeds in {:.1}s: {} passed, {} failed; {terms} elected terms, \
+         {committed} entries committed, {applies} applies checked",
         t.elapsed().as_secs_f64(),
         reports.len() - failed.len(),
         failed.len()

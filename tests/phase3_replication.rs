@@ -56,6 +56,23 @@ fn heavy_loss_still_converges() {
     assert!(failed.is_empty(), "seeds failed with 50% loss: {failed:?}");
 }
 
+/// The checks must be able to fail. Let followers skip the log-matching check
+/// and confirm the simulator catches nodes applying different commands.
+#[test]
+fn checker_catches_skipped_log_check() {
+    let reports = run_seeds(0..500, |seed| {
+        let mut c = SimConfig::random(seed);
+        c.bugs.skip_log_check = true;
+        c
+    });
+    let caught = reports
+        .iter()
+        .filter(|r| r.violations.iter().any(|v| v.contains("applied") || v.contains("different")))
+        .count();
+    eprintln!("skipped-log-check bug caught in {caught} of 500 seeds");
+    assert!(caught > 0, "the simulator never noticed diverging logs");
+}
+
 #[test]
 fn same_seed_replays_identically() {
     for seed in [3, 77, 4242] {
