@@ -21,8 +21,8 @@ node replays that log into its own in-memory key-value map.
 | Phase | What gets built | Done when | Status |
 |---|---|---|---|
 | 1 | Single-node store: get/put/delete, client protocol, write-ahead log with `fsync` | It survives `kill -9` without losing acknowledged writes | ✅ Done |
-| 2 | Raft leader election, run in a deterministic simulator | Exactly one leader per term, across 10,000 random seeds | ⏳ Next |
-| 3 | Log replication and commit | Every node applies the same commands in the same order, under message loss | |
+| 2 | Raft leader election, run in a deterministic simulator | Exactly one leader per term, across 10,000 random seeds | ✅ Done |
+| 3 | Log replication and commit | Every node applies the same commands in the same order, under message loss | ⏳ Next |
 | 4 | Linearizability checker plus fault injection: partitions, crashes, restarts | Thousands of seeded runs with no violations, and any failing seed replays exactly | |
 | 5 | Real networked cluster with tokio and TCP, a CLI client, Docker Compose 3-node setup | You can kill the leader mid-benchmark and the cluster recovers | |
 | 6 | Snapshots and log compaction, then benchmarks against etcd on the same hardware | A throughput and latency table | |
@@ -31,6 +31,7 @@ node replays that log into its own in-memory key-value map.
 Each finished phase has a plain-English write-up in [`docs/`](docs/):
 
 - [Phase 1: A single-node store that survives crashes](docs/phase-1.md)
+- [Phase 2: Leader election, tested in a simulator](docs/phase-2.md)
 
 ## Quick start
 
@@ -59,9 +60,24 @@ Kill the server however you like (even `kill -9`), start it again with the same
 cargo test
 ```
 
-This includes the Phase 1 crash test: eight clients write to the server while it
-is force-killed five times in a row, and every acknowledged write must survive
-each restart.
+This includes:
+
+- **Phase 1 crash test:** eight clients write to the server while it is force-killed
+  five times in a row, and every acknowledged write must survive each restart.
+- **Phase 2 election test:** 10,000 seeded simulations of clusters on a lossy,
+  partitioned network. No term may ever have two leaders, and once the network
+  heals, every node must follow a single leader.
+
+## The simulator
+
+Raft is tested in a deterministic simulator. One seed number decides everything:
+cluster size, message loss, delays, duplicates and network partitions. The same seed
+always replays the exact same run, so any failure can be reproduced.
+
+```sh
+cargo run --release --bin raftkv-sim -- --seeds 10000          # run many seeds
+cargo run --release --bin raftkv-sim -- --seed 7 --verbose     # replay one, step by step
+```
 
 ## Project layout
 
@@ -71,13 +87,19 @@ src/
   wal.rs                write-ahead log: checksummed, fsynced, recovers from torn writes
   protocol.rs           client protocol: one JSON request/response per line over TCP
   client.rs             blocking client library
+  raft.rs               the Raft node: terms, votes, heartbeats (pure logic, no I/O)
+  storage.rs            what Raft must keep on disk, plus an in-memory disk for tests
+  sim.rs                deterministic network simulator and safety checks
   bin/
     raftkv-single.rs    single-node server with group commit
     raftkv-cli.rs       command-line client
+    raftkv-sim.rs       run or replay simulated clusters
 tests/
   phase1_crash_recovery.rs
+  phase2_election.rs
 docs/
   phase-1.md
+  phase-2.md
 ```
 
 ## Client protocol
