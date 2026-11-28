@@ -9,6 +9,8 @@
 //! - ReadIndex: gets are answered by the leader after a heartbeat round,
 //!   without writing to the log (`--read-path log` keeps the old way), and a
 //!   leader cut off from the majority never answers a read.
+//! - Snapshots are binary and travel in chunks: a node that missed everything
+//!   catches up through a snapshot sent as 100+ small chunks over real TCP.
 
 use raftkv::client::{Client, ClusterClient};
 use raftkv::protocol::{Call, Request, Response};
@@ -194,6 +196,53 @@ fn cut_off_leader_does_not_answer_reads() {
     }
     let resp = c.get("k");
     assert!(matches!(resp, Ok(Response::Error(_))), "a leader with no majority answered a read: {resp:?}");
+    drop(nodes);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn far_behind_node_catches_up_through_a_chunked_snapshot() {
+    let dir = temp_dir("chunked-snapshot");
+    let addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let peers = addrs.iter().enumerate().map(|(i, a)| format!("{}={a}", i + 1)).collect::<Vec<_>>().join(",");
+    let extra = ["--snapshot-every", "200", "--snapshot-chunk", "4096"];
+    let mut nodes: Vec<Option<Node>> =
+        vec![Some(start_with(1, &peers, &dir, &extra)), Some(start_with(2, &peers, &dir, &extra)), None];
+    // 2,000 keys of 200 bytes: a snapshot of about 450 KB, so 100+ chunks.
+    let writers: Vec<_> = (0..16)
+        .map(|w| {
+            let addrs = addrs[..2].to_vec();
+            std::thread::spawn(move || {
+                let mut c = ClusterClient::new(addrs);
+                for n in 0..125 {
+                    let key = format!("k{}", w * 125 + n);
+                    assert!(matches!(c.put(&key, &"x".repeat(200)), Ok(Response::Value(_))));
+                }
+            })
+        })
+        .collect();
+    for w in writers {
+        w.join().unwrap();
+    }
+    let t0 = Instant::now();
+    nodes[2] = Some(start_with(3, &peers, &dir, &extra));
+    let target = (0..2).filter_map(|i| ClusterClient::status(&addrs[i]).ok()).map(|s| s.commit_index).max().unwrap();
+    loop {
+        let s = ClusterClient::status(&addrs[2]).ok();
+        if let Some(s) = s.as_ref().filter(|s| s.last_applied >= target) {
+            eprintln!("node 3 caught up to {target} in {:?} (snapshot at {})", t0.elapsed(), s.snapshot_index);
+            assert!(s.snapshot_index > 0, "node 3 should have caught up through a snapshot");
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20), "node 3 never caught up: {s:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // With node 1 down, the cluster of 2 and 3 still has every key.
+    nodes[0] = None;
+    let mut c = ClusterClient::new(addrs.clone());
+    for key in ["k0", "k999", "k1999"] {
+        assert!(matches!(c.get(key), Ok(Response::Value(Some(_)))), "{key} missing");
+    }
     drop(nodes);
     std::fs::remove_dir_all(&dir).ok();
 }

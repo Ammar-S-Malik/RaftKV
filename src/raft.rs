@@ -12,6 +12,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub type NodeId = u64;
 pub type Term = u64;
@@ -19,10 +20,26 @@ pub type Index = u64;
 
 /// Most entries a leader puts in one AppendEntries message.
 const MAX_BATCH: usize = 64;
+/// Most key and value bytes in one AppendEntries message (one entry always
+/// goes, however big), so a message stays well inside a peer's line limit.
+const MAX_BATCH_BYTES: usize = 1 << 20;
 
-/// A snapshot carries the whole map, so once one is on its way to a follower
-/// the leader doesn't send another until the follower answers or this many
-/// ticks pass (in case it was lost). About a second with 10 ms ticks.
+/// Roughly how many bytes an entry adds to a message.
+fn entry_size(e: &Entry) -> usize {
+    let cmd = match &e.payload {
+        Payload::Noop => return 32,
+        Payload::Cmd { cmd, .. } => cmd,
+    };
+    64 + match cmd {
+        Command::Put { key, value } => key.len() + value.len(),
+        Command::Get { key } | Command::Delete { key } => key.len(),
+    }
+}
+
+/// A snapshot goes to a follower one chunk at a time: the next chunk is sent
+/// when the follower answers the last one. If no answer comes for this many
+/// ticks (a chunk or its answer was lost), the leader sends the chunk the
+/// follower last asked for again. About a second with 10 ms ticks.
 const SNAPSHOT_RETRY_TICKS: u64 = 100;
 
 /// What a log entry carries.
@@ -53,12 +70,13 @@ pub struct Entry {
 
 /// A copy of the whole key-value map as of one log index. It stands in for every
 /// log entry up to and including that index, so those entries can be thrown away.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub last_index: Index,
     pub last_term: Term,
-    /// The `KvStore` (data and client sessions), as JSON.
-    pub data: String,
+    /// The `KvStore` (data and client sessions), from `KvStore::encode` (or
+    /// JSON, in snapshots written by older versions).
+    pub data: Vec<u8>,
 }
 
 /// The messages nodes send each other.
@@ -109,9 +127,24 @@ pub enum Message {
         read_round: u64,
     },
     /// "You're so far behind that the entries you need are gone. Here's the
-    /// whole map instead." Answered with an `AppendEntriesResponse`.
+    /// whole map instead", one chunk at a time: `data` is the snapshot's bytes
+    /// from `offset` on, and `done` marks the last chunk. Each chunk is
+    /// answered with an `InstallSnapshotResponse`, the last one (once the
+    /// snapshot is installed) with an `AppendEntriesResponse`.
     InstallSnapshot {
-        snapshot: Snapshot,
+        last_index: Index,
+        last_term: Term,
+        offset: u64,
+        #[serde(with = "crate::codec::base64_bytes")]
+        data: Vec<u8>,
+        done: bool,
+    },
+    /// "For the snapshot up to `last_index`, send me the bytes from
+    /// `next_offset` on." After a lost or out-of-order chunk, or a restart,
+    /// that may be an earlier offset than the leader expects (0: start over).
+    InstallSnapshotResponse {
+        last_index: Index,
+        next_offset: u64,
     },
 }
 
@@ -160,6 +193,18 @@ pub struct ReadDone {
     pub outcome: ReadOutcome,
 }
 
+/// A snapshot on its way to one follower.
+struct SnapshotSend {
+    /// The snapshot being sent. A transfer keeps the snapshot it started
+    /// with even if the leader takes a newer one meanwhile, so it always
+    /// finishes; the follower gets the newer one next if it still needs it.
+    snap: Arc<Snapshot>,
+    /// Where the last chunk sent started.
+    offset: u64,
+    /// When it was sent (in ticks).
+    sent_at: u64,
+}
+
 /// A read waiting for its leadership check and for the map to catch up.
 struct PendingRead {
     ctx: u64,
@@ -188,6 +233,10 @@ pub struct Bugs {
     /// When a snapshot arrives from the leader, keep the old map instead of
     /// loading the snapshot's.
     pub ignore_snapshot_data: bool,
+    /// Take every snapshot chunk as the next one, without checking its offset
+    /// or which snapshot it belongs to, so a lost, repeated or out-of-order
+    /// chunk corrupts the snapshot.
+    pub snapshot_chunks_unchecked: bool,
     /// Let messages out without syncing the disk first, so a node can promise
     /// something (a vote, a stored entry) that a crash then makes it forget.
     pub send_before_sync: bool,
@@ -223,6 +272,8 @@ pub struct Config {
     /// A leader that hasn't heard from a majority for an election timeout
     /// steps down (check-quorum, dissertation 6.2).
     pub check_quorum: bool,
+    /// Most snapshot bytes in one InstallSnapshot message.
+    pub snapshot_chunk: usize,
     pub bugs: Bugs,
 }
 
@@ -240,6 +291,7 @@ impl Config {
             session_ttl: Some(60 * 60 * 1000),
             pre_vote: true,
             check_quorum: true,
+            snapshot_chunk: 1 << 20,
             bugs: Bugs::default(),
         }
     }
@@ -252,7 +304,7 @@ pub struct RaftNode {
     disk: Box<dyn Disk + Send>,
     hs: HardState,
     /// The latest snapshot: everything up to `snapshot.last_index`.
-    snapshot: Snapshot,
+    snapshot: Arc<Snapshot>,
     /// The log after the snapshot. `log[i]` holds index `snapshot.last_index + i + 1`.
     log: Vec<Entry>,
     /// Set when a snapshot from the leader replaces our state (for the simulator).
@@ -280,9 +332,11 @@ pub struct RaftNode {
     /// Highest index already sent to each follower (lets new entries stream
     /// out without resending everything that's still in flight).
     sent_index: BTreeMap<NodeId, Index>,
-    /// Followers with a snapshot on its way to them: the snapshot's index and
-    /// the tick it was sent at.
-    snapshot_in_flight: BTreeMap<NodeId, (Index, u64)>,
+    /// Followers with a snapshot on its way to them.
+    snapshot_in_flight: BTreeMap<NodeId, SnapshotSend>,
+    /// Follower only: the snapshot being received, as (last index, last term,
+    /// the bytes so far). Kept in memory only; a restart starts it over.
+    incoming: Option<(Index, Term, Vec<u8>)>,
     /// Ticks since this node started (a clock for the retry above).
     ticks: u64,
     /// New entries were proposed and need to go out.
@@ -312,11 +366,11 @@ impl RaftNode {
     /// rebuilt by re-applying entries as they're (re)learned to be committed.
     pub fn new(cfg: Config, mut disk: Box<dyn Disk + Send>) -> Self {
         let (hs, snapshot, log) = disk.load();
-        let snapshot = snapshot.unwrap_or_default();
+        let snapshot = Arc::new(snapshot.unwrap_or_default());
         let mut kv = if snapshot.data.is_empty() {
             KvStore::new()
         } else {
-            serde_json::from_str::<KvStore>(&snapshot.data).expect("snapshot on disk is valid")
+            KvStore::decode(&snapshot.data).unwrap_or_else(|e| panic!("snapshot on disk is damaged: {e}"))
         };
         kv.prepare(cfg.session_ttl);
         let peers = cfg.nodes.iter().copied().filter(|&n| n != cfg.id).collect();
@@ -346,6 +400,7 @@ impl RaftNode {
             match_index: BTreeMap::new(),
             sent_index: BTreeMap::new(),
             snapshot_in_flight: BTreeMap::new(),
+            incoming: None,
             ticks: 0,
             pending_broadcast: false,
             durable,
@@ -687,7 +742,12 @@ impl RaftNode {
                 }
                 self.handle_append_response(env.from, success, match_index)
             }
-            Message::InstallSnapshot { snapshot } => self.handle_install_snapshot(env.from, snapshot),
+            Message::InstallSnapshot { last_index, last_term, offset, data, done } => {
+                self.handle_install_snapshot(env.from, last_index, last_term, offset, data, done)
+            }
+            Message::InstallSnapshotResponse { last_index, next_offset } => {
+                self.handle_snapshot_response(env.from, last_index, next_offset)
+            }
         }
     }
 
@@ -842,27 +902,64 @@ impl RaftNode {
     /// snapshot if those entries have already been folded into it.
     fn send_append(&mut self, peer: NodeId, from: Index) {
         if from <= self.snapshot.last_index {
-            if let Some(&(_, sent_at)) = self.snapshot_in_flight.get(&peer) {
-                if self.ticks - sent_at < SNAPSHOT_RETRY_TICKS {
-                    return; // One is already on its way; don't send the whole map again.
-                }
-            }
+            let (snap, offset) = match self.snapshot_in_flight.get(&peer) {
+                // A chunk is on its way; its answer asks for the next one.
+                Some(s) if self.ticks - s.sent_at < SNAPSHOT_RETRY_TICKS => return,
+                // No answer for a while: send that chunk again.
+                Some(s) if s.snap.last_index == self.snapshot.last_index => (s.snap.clone(), s.offset),
+                // None yet, or a silent transfer of an older one: start the latest.
+                _ => (self.snapshot.clone(), 0),
+            };
             let s = self.sent_index.entry(peer).or_insert(0);
-            *s = (*s).max(self.snapshot.last_index);
-            self.snapshot_in_flight.insert(peer, (self.snapshot.last_index, self.ticks));
-            let snapshot = self.snapshot.clone();
-            return self.send(peer, Message::InstallSnapshot { snapshot });
+            *s = (*s).max(snap.last_index);
+            return self.send_snapshot_chunk(peer, snap, offset);
         }
         let prev_log_index = from - 1;
         let prev_log_term = self.term_at(prev_log_index).expect("leader has its own log");
         let skip = (prev_log_index - self.snapshot.last_index) as usize;
-        let entries: Vec<Entry> = self.log.iter().skip(skip).take(MAX_BATCH).cloned().collect();
+        let mut bytes = 0;
+        let entries: Vec<Entry> = self
+            .log
+            .iter()
+            .skip(skip)
+            .take(MAX_BATCH)
+            .take_while(|e| {
+                let first = bytes == 0;
+                bytes += entry_size(e);
+                first || bytes <= MAX_BATCH_BYTES
+            })
+            .cloned()
+            .collect();
         let sent = prev_log_index + entries.len() as Index;
         let s = self.sent_index.entry(peer).or_insert(0);
         *s = (*s).max(sent);
         let leader_commit = self.commit_index;
         let read_round = self.read_round;
         self.send(peer, Message::AppendEntries { prev_log_index, prev_log_term, entries, leader_commit, read_round });
+    }
+
+    /// Send `peer` the chunk of the current snapshot that starts at `offset`.
+    fn send_snapshot_chunk(&mut self, peer: NodeId, snap: Arc<Snapshot>, offset: u64) {
+        let len = snap.data.len();
+        let start = (offset as usize).min(len);
+        let end = (start + self.cfg.snapshot_chunk.max(1)).min(len);
+        let (last_index, last_term) = (snap.last_index, snap.last_term);
+        let data = snap.data[start..end].to_vec();
+        self.snapshot_in_flight.insert(peer, SnapshotSend { snap, offset: start as u64, sent_at: self.ticks });
+        let msg = Message::InstallSnapshot { last_index, last_term, offset: start as u64, data, done: end == len };
+        self.send(peer, msg);
+    }
+
+    /// A follower took a chunk (or turned one down) and says where to go on.
+    fn handle_snapshot_response(&mut self, peer: NodeId, last_index: Index, next_offset: u64) {
+        if self.role != Role::Leader {
+            return;
+        }
+        let Some(s) = self.snapshot_in_flight.get(&peer) else { return };
+        if s.snap.last_index == last_index && next_offset < s.snap.data.len() as u64 {
+            let snap = s.snap.clone();
+            self.send_snapshot_chunk(peer, snap, next_offset);
+        } // Otherwise a late or repeated answer.
     }
 
     fn handle_append_response(&mut self, peer: NodeId, success: bool, match_index: Index) {
@@ -873,7 +970,7 @@ impl RaftNode {
             let m = self.match_index.entry(peer).or_insert(0);
             *m = (*m).max(match_index);
             let m = *m;
-            if self.snapshot_in_flight.get(&peer).is_some_and(|&(index, _)| m >= index) {
+            if self.snapshot_in_flight.get(&peer).is_some_and(|s| m >= s.snap.last_index) {
                 self.snapshot_in_flight.remove(&peer); // It arrived (or wasn't needed).
             }
             self.next_index.insert(peer, m + 1);
@@ -999,40 +1096,71 @@ impl RaftNode {
         );
     }
 
-    /// The leader sent its snapshot because we're too far behind for entries.
-    fn handle_install_snapshot(&mut self, leader: NodeId, snapshot: Snapshot) {
+    /// The leader is sending its snapshot because we're too far behind for
+    /// entries. Chunks must arrive in order, all from the same snapshot; any
+    /// other chunk is turned down with the offset we need instead (0 if we
+    /// have nothing of that snapshot), and the leader carries on from there.
+    fn handle_install_snapshot(
+        &mut self,
+        leader: NodeId,
+        index: Index,
+        last_term: Term,
+        offset: u64,
+        data: Vec<u8>,
+        done: bool,
+    ) {
         self.role = Role::Follower;
         self.leader = Some(leader);
         self.reset_election_timer();
-        let index = snapshot.last_index;
         if index <= self.commit_index {
             // We already have everything it covers.
-            return self.send(
-                leader,
-                Message::AppendEntriesResponse { success: true, match_index: index, read_round: self.echo_round },
-            );
+            self.incoming = None;
+            return self
+                .send(leader, Message::AppendEntriesResponse { success: true, match_index: index, read_round: 0 });
         }
+        let fits = match &self.incoming {
+            _ if offset == 0 => true,
+            Some(_) if self.cfg.bugs.snapshot_chunks_unchecked => true,
+            Some((i, t, buf)) => (*i, *t) == (index, last_term) && buf.len() as u64 == offset,
+            None => false,
+        };
+        if !fits {
+            let next_offset = match &self.incoming {
+                Some((i, t, buf)) if (*i, *t) == (index, last_term) => buf.len() as u64,
+                _ => 0,
+            };
+            return self.send(leader, Message::InstallSnapshotResponse { last_index: index, next_offset });
+        }
+        if offset == 0 {
+            self.incoming = Some((index, last_term, Vec::new()));
+        }
+        let buf = &mut self.incoming.as_mut().expect("a snapshot being received").2;
+        buf.extend_from_slice(&data);
+        if !done {
+            let next_offset = buf.len() as u64;
+            return self.send(leader, Message::InstallSnapshotResponse { last_index: index, next_offset });
+        }
+        let (_, _, data) = self.incoming.take().expect("a snapshot being received");
+        let kv = KvStore::decode(&data).unwrap_or_else(|e| panic!("the leader's snapshot is damaged: {e}"));
+
         // If our log agrees with the snapshot at its last entry, keep whatever we
         // have after it; otherwise our log is no use and goes entirely.
-        if self.term_at(index) == Some(snapshot.last_term) {
+        if self.term_at(index) == Some(last_term) {
             self.log.drain(..(index - self.snapshot.last_index) as usize);
         } else {
             self.log.clear();
         }
         if !self.cfg.bugs.ignore_snapshot_data {
-            self.kv = serde_json::from_str(&snapshot.data).expect("leader sent a valid snapshot");
+            self.kv = kv;
             self.kv.prepare(self.cfg.session_ttl);
         }
         self.commit_index = index;
         self.last_applied = index;
-        self.snapshot = snapshot;
+        self.snapshot = Arc::new(Snapshot { last_index: index, last_term, data });
         self.disk.save_snapshot(&self.snapshot, &self.hs, &self.log);
         self.durable = self.last_index();
         self.installed = Some(index);
-        self.send(
-            leader,
-            Message::AppendEntriesResponse { success: true, match_index: index, read_round: self.echo_round },
-        );
+        self.send(leader, Message::AppendEntriesResponse { success: true, match_index: index, read_round: 0 });
     }
 
     /// Once enough entries have been applied, fold them into a snapshot and
@@ -1043,9 +1171,9 @@ impl RaftNode {
         }
         let index = self.last_applied;
         let last_term = self.term_at(index).expect("applied entries are still in the log");
-        let data = serde_json::to_string(&self.kv).expect("the map serializes");
+        let data = self.kv.encode();
         self.log.drain(..(index - self.snapshot.last_index) as usize);
-        self.snapshot = Snapshot { last_index: index, last_term, data };
+        self.snapshot = Arc::new(Snapshot { last_index: index, last_term, data });
         // Everything the snapshot covers is already in the log on disk, so the
         // disk may write it in the background. Nothing new is made durable here.
         self.disk.compact(&self.snapshot, &self.hs, &self.log);
@@ -1306,7 +1434,7 @@ mod tests {
                 let mut next = Vec::new();
                 for env in queue {
                     if env.to == f {
-                        snapshots_to_f += matches!(env.msg, Message::InstallSnapshot { .. }) as u32;
+                        snapshots_to_f += matches!(env.msg, Message::InstallSnapshot { offset: 0, .. }) as u32;
                         continue;
                     }
                     let to = &mut nodes[(env.to - 1) as usize];
@@ -1477,6 +1605,64 @@ mod tests {
         assert!(nodes[l].read(3, "a".into()));
         run_without(&mut nodes, l, 60); // check-quorum makes it step down
         assert_eq!(nodes[l].take_reads(), vec![ReadDone { ctx: 3, outcome: ReadOutcome::NotLeader }]);
+    }
+
+    #[test]
+    fn snapshot_chunks_must_arrive_in_order() {
+        let mut f = node(2, 3);
+        let mut kv = KvStore::new();
+        kv.apply_once(1, 0, &put("a", "1"));
+        let data = kv.encode();
+        let chunk = |offset: usize, len: usize| Envelope {
+            from: 1,
+            to: 2,
+            term: 1,
+            msg: Message::InstallSnapshot {
+                last_index: 5,
+                last_term: 1,
+                offset: offset as u64,
+                data: data[offset..offset + len].to_vec(),
+                done: offset + len == data.len(),
+            },
+        };
+        let answer = |f: &mut RaftNode| f.take_messages().pop().unwrap().msg;
+        let next = |n: usize| Message::InstallSnapshotResponse { last_index: 5, next_offset: n as u64 };
+        // A middle chunk with nothing before it: "start from 0".
+        f.step(chunk(10, 10));
+        assert_eq!(answer(&mut f), next(0));
+        f.step(chunk(0, 10));
+        assert_eq!(answer(&mut f), next(10));
+        // A repeat of part of the first chunk, then a gap: "I still need 10".
+        f.step(chunk(5, 5));
+        assert_eq!(answer(&mut f), next(10));
+        f.step(chunk(20, 5));
+        assert_eq!(answer(&mut f), next(10));
+        f.step(chunk(10, data.len() - 10));
+        assert_eq!(answer(&mut f), Message::AppendEntriesResponse { success: true, match_index: 5, read_round: 0 });
+        assert_eq!(f.snapshot_index(), 5);
+        assert_eq!(f.kv().get("a").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn small_chunks_carry_a_snapshot_to_a_far_behind_follower() {
+        let cfg = |id: NodeId| {
+            let mut c = Config::new(id, vec![1, 2, 3], id);
+            c.snapshot_every = 20;
+            c.snapshot_chunk = 7;
+            c
+        };
+        let mut nodes: Vec<RaftNode> = (1..=3).map(|id| RaftNode::new(cfg(id), Box::new(MemDisk::new()))).collect();
+        run(&mut nodes, 100);
+        let l = leader(&nodes);
+        let f = (l + 1) % 3;
+        for i in 0..60 {
+            nodes[l].propose(9, i, put(&format!("k{}", i % 9), &format!("value-{i}"))).unwrap();
+            run_without(&mut nodes, f, 2);
+        }
+        assert!(nodes[l].snapshot_index() >= 40);
+        run(&mut nodes, 300);
+        assert!(nodes[f].snapshot_index() >= 40, "follower should have installed a snapshot");
+        assert_eq!(nodes[f].kv(), nodes[l].kv());
     }
 
     #[test]

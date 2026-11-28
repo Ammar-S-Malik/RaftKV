@@ -170,15 +170,50 @@ impl Disk for MemDisk {
     }
 }
 
-/// One record in a node's on-disk log.
+/// One record in a node's on-disk log, stored as JSON. (Snapshots are stored
+/// in binary instead; see `snapshot_record`.)
 #[derive(Debug, Serialize, Deserialize)]
 enum Record {
     HardState(HardState),
     /// Entries to write. Anything already stored at or after the first one's
     /// index is replaced.
     Entries(Vec<Entry>),
-    /// A snapshot. Only ever the first record, written by a compaction.
-    Snapshot(Snapshot),
+    /// A snapshot as older versions wrote it: JSON, with the map as a JSON
+    /// string inside. Still read, never written.
+    Snapshot(JsonSnapshot),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JsonSnapshot {
+    last_index: u64,
+    last_term: Term,
+    data: String,
+}
+
+/// A snapshot record starts with these bytes (a JSON record never does),
+/// then the last index and term (u64, little-endian), then the snapshot's
+/// own bytes (`KvStore::encode`, which carries its own version and checksum).
+/// Only ever the first record in the file, written by a compaction.
+const SNAPSHOT_RECORD: &[u8; 8] = b"RKVSNAP1";
+
+fn snapshot_record(s: &Snapshot) -> Vec<u8> {
+    let mut b = Vec::with_capacity(24 + s.data.len());
+    b.extend_from_slice(SNAPSHOT_RECORD);
+    b.extend_from_slice(&s.last_index.to_le_bytes());
+    b.extend_from_slice(&s.last_term.to_le_bytes());
+    b.extend_from_slice(&s.data);
+    b
+}
+
+fn read_snapshot_record(raw: &[u8]) -> io::Result<Snapshot> {
+    if raw.len() < 24 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "snapshot record too short"));
+    }
+    Ok(Snapshot {
+        last_index: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+        last_term: u64::from_le_bytes(raw[16..24].try_into().unwrap()),
+        data: raw[24..].to_vec(),
+    })
 }
 
 /// A real disk: every change is appended to a write-ahead log (the one from
@@ -210,6 +245,11 @@ impl FileDisk {
         let mut snapshot: Option<Snapshot> = None;
         let mut log: Vec<Entry> = Vec::new();
         for raw in records {
+            if raw.starts_with(SNAPSHOT_RECORD) {
+                snapshot = Some(read_snapshot_record(&raw)?);
+                log.clear();
+                continue;
+            }
             let rec: Record =
                 serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             match rec {
@@ -222,7 +262,8 @@ impl FileDisk {
                     }
                 }
                 Record::Snapshot(s) => {
-                    snapshot = Some(s);
+                    let data = s.data.into_bytes();
+                    snapshot = Some(Snapshot { last_index: s.last_index, last_term: s.last_term, data });
                     log.clear();
                 }
             }
@@ -281,10 +322,8 @@ impl Disk for FileDisk {
         if let Some(c) = self.compaction.take() {
             let _ = c.writer.join();
         }
-        let mut records = vec![
-            serde_json::to_vec(&Record::Snapshot(snapshot.clone())).expect("serializes"),
-            serde_json::to_vec(&Record::HardState(hs.clone())).expect("serializes"),
-        ];
+        let mut records =
+            vec![snapshot_record(snapshot), serde_json::to_vec(&Record::HardState(hs.clone())).expect("serializes")];
         if !log.is_empty() {
             records.push(serde_json::to_vec(&Record::Entries(log.to_vec())).expect("serializes"));
         }
@@ -304,10 +343,8 @@ impl Disk for FileDisk {
         let (snapshot, hs, log) = (snapshot.clone(), hs.clone(), log.to_vec());
         let tmp = self.wal.temp_path();
         let writer = std::thread::spawn(move || {
-            let mut records = vec![
-                serde_json::to_vec(&Record::Snapshot(snapshot)).expect("serializes"),
-                serde_json::to_vec(&Record::HardState(hs)).expect("serializes"),
-            ];
+            let mut records =
+                vec![snapshot_record(&snapshot), serde_json::to_vec(&Record::HardState(hs)).expect("serializes")];
             if !log.is_empty() {
                 records.push(serde_json::to_vec(&Record::Entries(log)).expect("serializes"));
             }
@@ -394,7 +431,7 @@ mod tests {
     fn mem_disk_snapshot_is_durable_at_once() {
         let mut disk = MemDisk::new();
         disk.append_entries(&[entry(1, 1)]);
-        let snap = Snapshot { last_index: 1, last_term: 1, data: "{}".into() };
+        let snap = Snapshot { last_index: 1, last_term: 1, data: b"{}".to_vec() };
         disk.save_snapshot(&snap, &HardState { term: 1, voted_for: None }, &[]);
         disk.crash(0, true);
         let (_, s, log) = disk.load();
@@ -426,7 +463,7 @@ mod tests {
     #[test]
     fn background_compaction_keeps_writes_made_while_it_runs() {
         let d = dir("bg-compact");
-        let snap = Snapshot { last_index: 900, last_term: 1, data: "{}".into() };
+        let snap = Snapshot { last_index: 900, last_term: 1, data: b"{}".to_vec() };
         {
             let mut disk = FileDisk::open(&d).unwrap();
             disk.load();
@@ -467,7 +504,7 @@ mod tests {
             disk.load();
             disk.append_entries(&(1..=50).map(|i| entry(i, 1)).collect::<Vec<_>>());
             disk.sync();
-            let snap = Snapshot { last_index: 40, last_term: 1, data: "{}".into() };
+            let snap = Snapshot { last_index: 40, last_term: 1, data: b"{}".to_vec() };
             disk.compact(&snap, &HardState::default(), &(41..=50).map(|i| entry(i, 1)).collect::<Vec<_>>());
             disk.append_entries(&[entry(51, 1)]);
             // Power cut: nothing more runs, not even Drop. (The append above was
@@ -481,10 +518,51 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    /// A data directory written before snapshots went binary: its snapshot
+    /// record is JSON with the map as a JSON string. It must still load, and
+    /// the next compaction writes the binary format.
+    #[test]
+    fn old_json_snapshot_records_still_load() {
+        use crate::kv::KvStore;
+        use crate::raft::{Config, RaftNode};
+        let d = dir("legacy");
+        let mut kv = KvStore::new();
+        kv.apply_once(1, 0, &Command::Put { key: "old".into(), value: "json".into() });
+        let data = serde_json::to_string(&kv).unwrap();
+        let old = Record::Snapshot(JsonSnapshot { last_index: 7, last_term: 2, data });
+        {
+            std::fs::create_dir_all(&d).unwrap();
+            let (mut wal, _) = Wal::open(d.join("raft.wal")).unwrap();
+            wal.append(&serde_json::to_vec(&old).unwrap()).unwrap();
+            let hs = Record::HardState(HardState { term: 2, voted_for: None });
+            wal.append(&serde_json::to_vec(&hs).unwrap()).unwrap();
+            wal.append(&serde_json::to_vec(&Record::Entries(vec![entry(8, 2)])).unwrap()).unwrap();
+            wal.sync().unwrap();
+        }
+        let disk = FileDisk::open(&d).unwrap();
+        let node = RaftNode::new(Config::new(1, vec![1], 1), Box::new(disk));
+        assert_eq!(node.snapshot_index(), 7);
+        assert_eq!(node.kv().get("old").map(String::as_str), Some("json"));
+        assert_eq!(node.last_index(), 8);
+        drop(node);
+        // Rewrite it the new way and read it back.
+        let mut disk = FileDisk::open(&d).unwrap();
+        let (hs, s, log) = disk.load();
+        let s = s.unwrap();
+        let binary = Snapshot { data: KvStore::decode(&s.data).unwrap().encode(), ..s };
+        disk.save_snapshot(&binary, &hs, &log);
+        drop(disk);
+        let (_, s, log) = FileDisk::open(&d).unwrap().load();
+        assert_eq!(s.as_ref(), Some(&binary));
+        assert!(s.unwrap().data.starts_with(b"RKVS"));
+        assert_eq!(log, vec![entry(8, 2)]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     #[test]
     fn file_disk_compaction_keeps_snapshot_and_later_entries() {
         let d = dir("compact");
-        let snap = Snapshot { last_index: 100, last_term: 2, data: "{}".into() };
+        let snap = Snapshot { last_index: 100, last_term: 2, data: b"{}".to_vec() };
         {
             let mut disk = FileDisk::open(&d).unwrap();
             disk.load();

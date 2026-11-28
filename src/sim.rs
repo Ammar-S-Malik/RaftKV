@@ -90,6 +90,9 @@ pub struct SimConfig {
     /// Gets are answered by ReadIndex (no log entry) instead of going
     /// through the log like writes.
     pub read_index: bool,
+    /// Most snapshot bytes per InstallSnapshot message. Small values split
+    /// even the simulator's small maps into many chunks.
+    pub snapshot_chunk: usize,
     /// Deliberate bugs to switch on (for testing the checks).
     pub bugs: Bugs,
 }
@@ -126,6 +129,7 @@ impl SimConfig {
             pre_vote: !seed.is_multiple_of(4),
             check_quorum: !seed.is_multiple_of(3),
             read_index: !seed.is_multiple_of(5),
+            snapshot_chunk: [16, 64, 1 << 20][(seed / 7 % 3) as usize],
         }
     }
 }
@@ -161,7 +165,7 @@ pub struct SimReport {
     pub mid_step_crashes: u64,
     /// Snapshots a leader sent to a follower that was too far behind for entries.
     pub snapshots_installed: u64,
-    /// Snapshot messages leaders sent (each one carries the whole map).
+    /// Snapshot transfers leaders started (each one sends the whole map, in chunks).
     pub snapshots_sent: u64,
     /// Client sessions that expired (on the most advanced node).
     pub sessions_expired: u64,
@@ -310,6 +314,7 @@ impl Sim {
                 c.session_ttl = cfg.session_ttl;
                 c.pre_vote = cfg.pre_vote;
                 c.check_quorum = cfg.check_quorum;
+                c.snapshot_chunk = cfg.snapshot_chunk;
                 c
             })
             .collect();
@@ -699,7 +704,7 @@ impl Sim {
     // ----- The network ----------------------------------------------------
 
     fn send(&mut self, msg: NetMsg) {
-        if let NetMsg::Raft(Envelope { msg: Message::InstallSnapshot { .. }, .. }) = &msg {
+        if let NetMsg::Raft(Envelope { msg: Message::InstallSnapshot { offset: 0, .. }, .. }) = &msg {
             self.snapshots_sent += 1;
         }
         let lossy = !self.calm();
@@ -899,7 +904,10 @@ impl Sim {
                     Message::RequestVoteResponse { granted } => 2 + *granted as u64,
                     Message::AppendEntries { entries, .. } => 4 + 16 * entries.len() as u64,
                     Message::AppendEntriesResponse { match_index, .. } => 5 + 16 * match_index,
-                    Message::InstallSnapshot { snapshot } => 9 + 16 * snapshot.last_index,
+                    Message::InstallSnapshot { last_index, offset, .. } => 9 + 16 * last_index + (offset << 32),
+                    Message::InstallSnapshotResponse { last_index, next_offset } => {
+                        13 + 16 * last_index + (next_offset << 32)
+                    }
                     Message::PreVote { .. } => 10,
                     Message::PreVoteResponse { granted } => 11 + *granted as u64,
                 };

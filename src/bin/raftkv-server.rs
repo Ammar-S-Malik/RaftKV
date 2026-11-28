@@ -59,8 +59,12 @@ const MAX_BATCH: usize = 4_096;
 const MAX_CLIENTS: usize = 4_096;
 /// Longest request line a client may send.
 const MAX_CLIENT_LINE: usize = 1 << 20;
-/// Longest line a peer may send. A snapshot is one line holding the whole map.
-const MAX_PEER_LINE: usize = 1 << 30;
+/// Longest line a peer may send. Snapshots travel in chunks of at most
+/// `MAX_SNAPSHOT_CHUNK` bytes, which base64 makes a third bigger, so this
+/// leaves room for a full chunk or a full batch of entries.
+const MAX_PEER_LINE: usize = 8 << 20;
+/// Largest `--snapshot-chunk` allowed.
+const MAX_SNAPSHOT_CHUNK: usize = 4 << 20;
 
 /// The first line a peer sends on a new connection.
 #[derive(Serialize, Deserialize)]
@@ -103,6 +107,7 @@ struct Args {
     listen: Option<String>,
     data: PathBuf,
     snapshot_every: u64,
+    snapshot_chunk: usize,
     request_timeout: Duration,
     cluster_token: Option<String>,
     pre_vote: bool,
@@ -115,13 +120,14 @@ fn usage(err: &str) -> ! {
     if !err.is_empty() {
         eprintln!("error: {err}");
     }
-    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR] [--snapshot-every N] [--request-timeout-ms N] [--cluster-token TOKEN] [--no-pre-vote] [--no-check-quorum] [--read-path index|log]");
+    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR] [--snapshot-every N] [--snapshot-chunk BYTES] [--request-timeout-ms N] [--cluster-token TOKEN] [--no-pre-vote] [--no-check-quorum] [--read-path index|log]");
     std::process::exit(2);
 }
 
 fn parse_args() -> Args {
     let (mut id, mut peers, mut listen, mut data) = (None, BTreeMap::new(), None, None);
     let mut snapshot_every = 10_000u64;
+    let mut snapshot_chunk = 1usize << 20;
     let mut request_timeout = Duration::from_secs(5);
     let (mut pre_vote, mut check_quorum, mut read_index) = (true, true, true);
     let mut cluster_token = std::env::var("RAFTKV_CLUSTER_TOKEN").ok().filter(|t| !t.is_empty());
@@ -141,6 +147,12 @@ fn parse_args() -> Args {
             "--data" => data = Some(PathBuf::from(value())),
             "--snapshot-every" => {
                 snapshot_every = value().parse().unwrap_or_else(|_| usage("--snapshot-every must be a number"))
+            }
+            "--snapshot-chunk" => {
+                snapshot_chunk = value().parse().unwrap_or_else(|_| usage("--snapshot-chunk must be a number"));
+                if snapshot_chunk == 0 || snapshot_chunk > MAX_SNAPSHOT_CHUNK {
+                    usage("--snapshot-chunk must be between 1 and 4194304 bytes");
+                }
             }
             "--request-timeout-ms" => {
                 let ms = value().parse().unwrap_or_else(|_| usage("--request-timeout-ms must be a number"));
@@ -165,7 +177,19 @@ fn parse_args() -> Args {
         usage("--peers must include this node's own id and address");
     }
     let data = data.unwrap_or_else(|| PathBuf::from(format!("data/n{id}")));
-    Args { id, peers, listen, data, snapshot_every, request_timeout, cluster_token, pre_vote, check_quorum, read_index }
+    Args {
+        id,
+        peers,
+        listen,
+        data,
+        snapshot_every,
+        snapshot_chunk,
+        request_timeout,
+        cluster_token,
+        pre_vote,
+        check_quorum,
+        read_index,
+    }
 }
 
 /// A client request on its way to the driver, with where to send the answer.
@@ -194,6 +218,7 @@ async fn main() -> std::io::Result<()> {
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 ^ id;
     let mut cfg = Config::new(id, args.peers.keys().copied().collect(), seed);
     cfg.snapshot_every = args.snapshot_every;
+    cfg.snapshot_chunk = args.snapshot_chunk;
     cfg.pre_vote = args.pre_vote;
     cfg.check_quorum = args.check_quorum;
     let node = RaftNode::new(cfg, Box::new(disk));

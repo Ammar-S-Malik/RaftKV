@@ -3,8 +3,13 @@
 //! Later, every node in the cluster keeps one of these. Raft's whole job will be to
 //! make sure every node feeds the same commands into `apply`, in the same order.
 
+use crate::codec::{Reader, Writer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The first bytes of a binary snapshot, then its format version.
+const SNAPSHOT_MAGIC: &[u8; 4] = b"RKVS";
+const SNAPSHOT_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Command {
@@ -165,6 +170,118 @@ impl KvStore {
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
+
+    /// The whole store (data and client sessions) in the binary snapshot
+    /// format, version 1:
+    ///
+    /// ```text
+    ///   "RKVS"  version: u32  body length: u64  body  CRC-32 of everything before it: u32
+    ///   body:   clock  expired
+    ///           count, then per key:     key, value  (each a length + bytes)
+    ///           count, then per session: client  seq  answer (0, or 1 + length + bytes)
+    ///           count, then per client:  client  last used
+    /// ```
+    ///
+    /// The header integers are fixed-width little-endian; everything in the
+    /// body is a varint (see `codec::Writer::varint`). Keys come out sorted,
+    /// which lets `decode` build its maps in one pass.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Writer::default();
+        b.varint(self.clock);
+        b.varint(self.expired);
+        b.varint(self.data.len() as u64);
+        for (k, v) in &self.data {
+            b.bytes(k.as_bytes());
+            b.bytes(v.as_bytes());
+        }
+        b.varint(self.sessions.len() as u64);
+        for (&client, (seq, answer)) in &self.sessions {
+            b.varint(client);
+            b.varint(*seq);
+            match answer {
+                None => b.u8(0),
+                Some(a) => {
+                    b.u8(1);
+                    b.bytes(a.as_bytes());
+                }
+            }
+        }
+        b.varint(self.last_used.len() as u64);
+        for (&client, &time) in &self.last_used {
+            b.varint(client);
+            b.varint(time);
+        }
+        let mut out = Writer { buf: Vec::with_capacity(b.buf.len() + 20) };
+        out.buf.extend_from_slice(SNAPSHOT_MAGIC);
+        out.u32(SNAPSHOT_VERSION);
+        out.u64(b.buf.len() as u64);
+        out.buf.extend_from_slice(&b.buf);
+        let crc = crc32fast::hash(&out.buf);
+        out.u32(crc);
+        out.buf
+    }
+
+    /// Read a snapshot written by `encode`, or by an older version of RaftKV
+    /// (JSON, which starts with `{`). Damaged or unknown data is an error.
+    /// Call `prepare` on the result.
+    pub fn decode(data: &[u8]) -> Result<KvStore, String> {
+        if data.first() == Some(&b'{') {
+            return serde_json::from_slice(data).map_err(|e| format!("bad JSON snapshot: {e}"));
+        }
+        if data.len() < 20 || &data[..4] != SNAPSHOT_MAGIC {
+            return Err("not a RaftKV snapshot".into());
+        }
+        let mut header = Reader::new(&data[4..16]);
+        let (version, len) = (header.u32()?, header.u64()?);
+        if version != SNAPSHOT_VERSION {
+            return Err(format!("snapshot format version {version} is newer than this program understands"));
+        }
+        let body_end = data.len() - 4;
+        if len != (body_end - 16) as u64 {
+            return Err(format!("snapshot body is {} bytes, header says {len}", body_end - 16));
+        }
+        let crc = u32::from_le_bytes(data[body_end..].try_into().unwrap());
+        if crc32fast::hash(&data[..body_end]) != crc {
+            return Err("snapshot checksum mismatch".into());
+        }
+        let mut r = Reader::new(&data[16..body_end]);
+        let (clock, expired) = (r.varint()?, r.varint()?);
+        // Each list is sorted (it was written from a sorted map), so collecting
+        // it builds the map in one pass instead of one insert at a time.
+        let n = r.count(2)?;
+        let mut data = Vec::with_capacity(n);
+        for _ in 0..n {
+            data.push((r.string()?, r.string()?));
+        }
+        let n = r.count(3)?;
+        let mut sessions = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (client, seq) = (r.varint()?, r.varint()?);
+            let answer = match r.u8()? {
+                0 => None,
+                1 => Some(r.string()?),
+                t => return Err(format!("bad answer tag {t}")),
+            };
+            sessions.push((client, (seq, answer)));
+        }
+        let n = r.count(2)?;
+        let mut last_used = Vec::with_capacity(n);
+        for _ in 0..n {
+            last_used.push((r.varint()?, r.varint()?));
+        }
+        let kv = KvStore {
+            data: data.into_iter().collect(),
+            sessions: sessions.into_iter().collect(),
+            last_used: last_used.into_iter().collect(),
+            clock,
+            expired,
+            ..KvStore::default()
+        };
+        if r.remaining() != 0 {
+            return Err(format!("{} unexpected bytes at the end of the snapshot", r.remaining()));
+        }
+        Ok(kv)
+    }
 }
 
 #[cfg(test)]
@@ -224,7 +341,7 @@ mod tests {
         let put = |v: &str| Command::Put { key: "k".into(), value: v.into() };
         kv.apply_at(1, 0, 100, &put("a"));
         kv.apply_at(2, 0, 900, &put("b"));
-        let mut copy: KvStore = serde_json::from_str(&serde_json::to_string(&kv).unwrap()).unwrap();
+        let mut copy = KvStore::decode(&kv.encode()).unwrap();
         copy.prepare(Some(1000));
         assert_eq!(copy, kv);
         for k in [&mut kv, &mut copy] {
@@ -232,5 +349,86 @@ mod tests {
         }
         assert_eq!(copy, kv);
         assert_eq!(kv.sessions(), 2, "client 1 expired, 2 and 3 remain");
+    }
+
+    fn sample() -> KvStore {
+        let mut kv = KvStore::new();
+        kv.prepare(Some(1000));
+        for i in 0..50u64 {
+            let cmd = Command::Put { key: format!("key-{i}"), value: "v".repeat(i as usize) };
+            kv.apply_at(i % 7, i, i * 10, &cmd);
+        }
+        kv.apply_at(9, 1, 600, &Command::Delete { key: "key-3".into() });
+        kv
+    }
+
+    #[test]
+    fn binary_snapshot_round_trips() {
+        let kv = sample();
+        let mut copy = KvStore::decode(&kv.encode()).unwrap();
+        copy.prepare(Some(1000));
+        assert_eq!(copy, kv);
+        let mut empty = KvStore::decode(&KvStore::new().encode()).unwrap();
+        empty.prepare(None);
+        assert_eq!(empty, KvStore::new());
+    }
+
+    #[test]
+    fn old_json_snapshots_still_load() {
+        let kv = sample();
+        let mut copy = KvStore::decode(serde_json::to_string(&kv).unwrap().as_bytes()).unwrap();
+        copy.prepare(Some(1000));
+        assert_eq!(copy, kv);
+    }
+
+    #[test]
+    fn damaged_snapshots_are_refused() {
+        let good = sample().encode();
+        // Every truncation, and a flipped bit anywhere, is caught.
+        for cut in 0..good.len() {
+            assert!(KvStore::decode(&good[..cut]).is_err(), "truncated to {cut} bytes was accepted");
+        }
+        for i in 0..good.len() {
+            let mut bad = good.clone();
+            bad[i] ^= 0x10;
+            assert!(KvStore::decode(&bad).is_err(), "a flipped bit at byte {i} was accepted");
+        }
+        let mut future = good.clone();
+        future[4] = 2;
+        assert!(KvStore::decode(&future).unwrap_err().contains("version 2"));
+    }
+
+    /// Size and speed of the binary format against the JSON one, at 100k and
+    /// 1M keys. Run with
+    /// `cargo test --release --lib -- --ignored --nocapture snapshot_format`.
+    #[test]
+    #[ignore]
+    fn snapshot_format_size_and_speed() {
+        for keys in [100_000u64, 1_000_000] {
+            let mut kv = KvStore::new();
+            for i in 0..keys {
+                let cmd =
+                    Command::Put { key: format!("key-{i:08}"), value: format!("value-{i:08}-{}", "x".repeat(80)) };
+                kv.apply_at(i % 1000, i, 0, &cmd);
+            }
+            let t = std::time::Instant::now();
+            let json = serde_json::to_vec(&kv).unwrap();
+            let json_write = t.elapsed();
+            let t = std::time::Instant::now();
+            let _: KvStore = serde_json::from_slice(&json).unwrap();
+            let json_read = t.elapsed();
+            let t = std::time::Instant::now();
+            let bin = kv.encode();
+            let bin_write = t.elapsed();
+            let t = std::time::Instant::now();
+            KvStore::decode(&bin).unwrap();
+            let bin_read = t.elapsed();
+            println!(
+                "{keys} keys: JSON {} bytes, write {json_write:?}, read {json_read:?}; \
+                 binary {} bytes, write {bin_write:?}, read {bin_read:?}",
+                json.len(),
+                bin.len()
+            );
+        }
     }
 }

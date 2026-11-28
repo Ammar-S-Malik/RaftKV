@@ -1,9 +1,13 @@
-//! Phase 8 in the simulator: reads answered by ReadIndex (no log entry) are
-//! checked for linearizability along with everything else.
+//! Phase 8 in the simulator.
 //!
-//! `SimConfig::random` already turns ReadIndex on for four seeds in five (the
-//! main sweep in `phase4_linearizability.rs` covers it); these tests force it
-//! on, with and without check-quorum, and plant a bug to prove it is caught.
+//! - Reads answered by ReadIndex (no log entry) are checked for
+//!   linearizability along with everything else. `SimConfig::random` turns
+//!   ReadIndex on for four seeds in five (the main sweep in
+//!   `phase4_linearizability.rs` covers it); these tests force it on, with and
+//!   without check-quorum, and plant a bug to prove it is caught.
+//! - Snapshots travel in chunks. `SimConfig::random` picks 16-byte, 64-byte or
+//!   1 MiB chunks; here every chunk size runs with frequent snapshots, and a
+//!   follower that doesn't check chunk order must be caught.
 
 use raftkv::sim::{run_seeds, SimConfig, SimReport};
 
@@ -52,4 +56,34 @@ fn checker_catches_reads_without_a_quorum_check() {
         &caught[..caught.len().min(5)]
     );
     assert!(!caught.is_empty(), "stale ReadIndex reads were never noticed");
+}
+
+#[test]
+fn chunked_snapshots_keep_every_check_passing() {
+    for chunk in [16, 64, 1 << 20] {
+        let reports = sweep(2000, |c| {
+            c.snapshot_chunk = chunk;
+            c.snapshot_every = 5;
+        });
+        let failed: Vec<_> = reports.iter().filter(|r| !r.passed()).collect();
+        for f in failed.iter().take(5) {
+            eprintln!("seed {} FAILED: {:?}", f.seed, f.violations);
+        }
+        let installed: u64 = reports.iter().map(|r| r.snapshots_installed).sum();
+        eprintln!("{chunk}-byte chunks: {installed} snapshots installed");
+        assert!(failed.is_empty(), "{} seeds failed with {chunk}-byte chunks", failed.len());
+        assert!(installed > 1000, "too few snapshots were installed to test anything");
+    }
+}
+
+#[test]
+fn checker_catches_unchecked_snapshot_chunks() {
+    let reports = sweep(2000, |c| {
+        c.snapshot_chunk = 16;
+        c.snapshot_every = 5;
+        c.bugs.snapshot_chunks_unchecked = true;
+    });
+    let caught = reports.iter().filter(|r| !r.passed()).count();
+    eprintln!("unchecked-chunks bug caught in {caught} of 2000 seeds");
+    assert!(caught > 0, "a follower taking chunks in any order was never caught");
 }

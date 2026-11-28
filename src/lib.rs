@@ -1,6 +1,7 @@
 //! raftkv: a distributed key-value store built on Raft.
 
 pub mod client;
+pub mod codec;
 pub mod kv;
 pub mod linearizability;
 pub mod protocol;

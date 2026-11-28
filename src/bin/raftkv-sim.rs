@@ -10,6 +10,7 @@
 //!     raftkv-sim --bug-ignore-snapshot another: a follower ignores the data in a snapshot
 //!     raftkv-sim --bug-send-before-sync another: messages leave before the disk is synced
 //!     raftkv-sim --bug-read-index-skips-quorum another: a leader answers reads without checking it still leads
+//!     raftkv-sim --bug-snapshot-chunks-unchecked another: a follower takes snapshot chunks in any order
 
 use raftkv::raft::Bugs;
 use raftkv::sim::{run_seeds, Sim, SimConfig};
@@ -17,7 +18,7 @@ use raftkv::sim::{run_seeds, Sim, SimConfig};
 fn usage() -> ! {
     eprintln!(
         "usage: raftkv-sim [--seeds N] [--start S] [--seed S [--verbose]] \
-         [--bug-vote-twice] [--bug-skip-log-check] [--bug-stale-reads] [--bug-ignore-snapshot] [--bug-send-before-sync] [--bug-read-index-skips-quorum]"
+         [--bug-vote-twice] [--bug-skip-log-check] [--bug-stale-reads] [--bug-ignore-snapshot] [--bug-send-before-sync] [--bug-read-index-skips-quorum] [--bug-snapshot-chunks-unchecked]"
     );
     std::process::exit(2);
 }
@@ -39,6 +40,7 @@ fn main() {
             "--bug-ignore-snapshot" => bugs.ignore_snapshot_data = true,
             "--bug-send-before-sync" => bugs.send_before_sync = true,
             "--bug-read-index-skips-quorum" => bugs.read_index_skips_quorum = true,
+            "--bug-snapshot-chunks-unchecked" => bugs.snapshot_chunks_unchecked = true,
             _ => usage(),
         }
     }
