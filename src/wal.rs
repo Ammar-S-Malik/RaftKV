@@ -2,28 +2,49 @@
 //!
 //! Record layout: `[len: u32 LE][crc32(payload): u32 LE][payload]`.
 //!
-//! On open, records are read until end of file or until the first record that is
-//! incomplete or fails its checksum. That can only be a write that was cut off by a
-//! crash before it was fsynced (and so was never acknowledged), so the file is
-//! truncated there and new records append cleanly after the last good one.
+//! On open, records are read until end of file. A crash can only cut off the
+//! last write, which was never fsynced (and so never acknowledged): a final
+//! record that runs past the end of the file or fails its checksum is that torn
+//! write, so the file is truncated there and new records append cleanly after
+//! the last good one.
+//!
+//! Zeros from some point to the end of the file count as torn too (after a
+//! power cut, a file system can leave space it never wrote as zeros).
+//!
+//! A bad record with more data after it is something else: the disk corrupted a
+//! write that was already fsynced. Dropping it and everything after would
+//! quietly forget acknowledged entries and votes, so `open` refuses instead,
+//! as etcd does. (The fix is to wipe that node's data directory and let it
+//! catch up from the others.)
+//!
+//! No record may be longer than `MAX_RECORD`; `append` and the rewrite
+//! functions refuse one, rather than write a record `open` would reject.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const HEADER: usize = 8;
-const MAX_RECORD: usize = 512 << 20;
-
 pub struct Wal {
     file: Option<File>,
     path: PathBuf,
     size: u64,
 }
 
-fn frame(payload: &[u8], out: &mut Vec<u8>) {
+/// Longest payload a record may have.
+pub const MAX_RECORD: usize = 512 << 20;
+
+fn frame(payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    if payload.len() > MAX_RECORD {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("a {} byte record is over the {MAX_RECORD} byte limit", payload.len()),
+        ));
+    }
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
     out.extend_from_slice(payload);
+    Ok(())
 }
 
 impl Wal {
@@ -42,14 +63,28 @@ impl Wal {
         let mut records = Vec::new();
         let mut pos = 0usize;
         while buf.len() - pos >= HEADER {
+            if buf[pos..].iter().all(|&b| b == 0) {
+                break; // Zeros to the end: space a crash left unwritten, also a torn write.
+            }
             let len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
             let crc = u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().unwrap());
-            if len > MAX_RECORD || buf.len() - pos - HEADER < len {
-                break;
+            let left = buf.len() - pos - HEADER;
+            if len > left {
+                break; // Runs past the end: the torn last write.
             }
             let payload = &buf[pos + HEADER..pos + HEADER + len];
-            if crc32fast::hash(payload) != crc {
-                break;
+            if len > MAX_RECORD || crc32fast::hash(payload) != crc {
+                if len == left {
+                    break; // The last record, torn.
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{}: record at byte {pos} is corrupt and {} bytes follow it; refusing to drop                          data that was already synced",
+                        path.display(),
+                        left - len
+                    ),
+                ));
             }
             records.push(payload.to_vec());
             pos += HEADER + len;
@@ -69,8 +104,8 @@ impl Wal {
 
     /// Append a record. It is not durable until `sync` returns.
     pub fn append(&mut self, payload: &[u8]) -> io::Result<()> {
-        let mut rec = Vec::with_capacity(HEADER + payload.len());
-        frame(payload, &mut rec);
+        let mut rec = Vec::with_capacity(HEADER + payload.len().min(MAX_RECORD));
+        frame(payload, &mut rec)?;
         self.file().write_all(&rec)?;
         self.size += rec.len() as u64;
         Ok(())
@@ -116,7 +151,7 @@ impl Wal {
         let mut rec = Vec::new();
         for r in records {
             rec.clear();
-            frame(r.as_ref(), &mut rec);
+            frame(r.as_ref(), &mut rec)?;
             w.write_all(&rec)?;
             size += rec.len() as u64;
         }
@@ -139,7 +174,7 @@ impl Wal {
             let mut f = OpenOptions::new().append(true).open(tmp)?;
             let mut buf = Vec::new();
             for r in tail {
-                frame(r.as_ref(), &mut buf);
+                frame(r.as_ref(), &mut buf)?;
             }
             if !buf.is_empty() {
                 f.write_all(&buf)?;
@@ -213,6 +248,55 @@ mod tests {
         std::fs::write(&p, &bytes).unwrap();
         let (_, recs) = Wal::open(&p).unwrap();
         assert_eq!(recs, vec![b"good".to_vec()]);
+    }
+
+    #[test]
+    fn corruption_before_the_end_is_refused_not_truncated() {
+        let p = tmp_path("midcrc");
+        {
+            let (mut w, _) = Wal::open(&p).unwrap();
+            for r in [b"one".as_slice(), b"two", b"three"] {
+                w.append(r).unwrap();
+            }
+            w.sync().unwrap();
+        }
+        // Flip a byte inside the second record: synced data after it must not be dropped.
+        let mut bytes = std::fs::read(&p).unwrap();
+        bytes[HEADER + 3 + HEADER] ^= 0xFF;
+        std::fs::write(&p, &bytes).unwrap();
+        let err = Wal::open(&p).err().expect("open must refuse a corrupt log");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&p).unwrap(), bytes, "the file must be left as it was");
+    }
+
+    #[test]
+    fn zeros_at_the_end_are_a_torn_write() {
+        let p = tmp_path("zeros");
+        {
+            let (mut w, _) = Wal::open(&p).unwrap();
+            w.append(b"one").unwrap();
+            w.sync().unwrap();
+        }
+        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(&[0u8; 4096]).unwrap();
+        drop(f);
+        let (_, recs) = Wal::open(&p).unwrap();
+        assert_eq!(recs, vec![b"one".to_vec()]);
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), (HEADER + 3) as u64, "zeros truncated");
+    }
+
+    #[test]
+    fn oversized_records_are_refused_on_write() {
+        let p = tmp_path("big");
+        let (mut w, _) = Wal::open(&p).unwrap();
+        let big = vec![0u8; MAX_RECORD + 1];
+        assert_eq!(w.append(&big).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(w.rewrite([big.as_slice()]).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // Nothing was written, and the log still works.
+        w.append(b"ok").unwrap();
+        w.sync().unwrap();
+        drop(w);
+        assert_eq!(Wal::open(&p).unwrap().1, vec![b"ok".to_vec()]);
     }
 
     #[test]
