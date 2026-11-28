@@ -121,6 +121,11 @@ fn main() {
         "  {ops} client operations checked for linearizability ({unknown} never answered), \
          {unchecked} histories too large to check"
     );
+    if unchecked > 0 {
+        let seeds: Vec<u64> =
+            reports.iter().filter(|r| r.linearizable.is_none()).map(|r| r.seed).take(10).collect();
+        println!("  WARNING: {unchecked} runs were not checked for linearizability (e.g. seeds {seeds:?})");
+    }
     for r in failed.iter().take(20) {
         println!("  seed {}: {}", r.seed, r.violations.join("; "));
     }

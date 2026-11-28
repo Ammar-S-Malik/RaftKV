@@ -35,8 +35,15 @@ fn snapshots_keep_every_check_passing_across_many_seeds() {
     }
     let installed: u64 = reports.iter().map(|r| r.snapshots_installed).sum();
     let ops: u64 = reports.iter().map(|r| r.ops_ok + r.ops_unknown).sum();
-    eprintln!("{n} seeds, {} failed; {installed} snapshots installed, {ops} client operations checked", failures.len());
+    // A run whose history was too large for the checker says nothing either
+    // way, so it must not quietly count as a pass.
+    let unchecked = reports.iter().filter(|r| r.linearizable.is_none()).count();
+    eprintln!(
+        "{n} seeds, {} failed; {installed} snapshots installed, {ops} client operations checked, {unchecked} histories too large to check",
+        failures.len()
+    );
     assert!(failures.is_empty(), "{} of {n} seeds failed", failures.len());
+    assert_eq!(unchecked, 0, "some histories were too large for the checker");
     assert!(installed > 1000, "followers should often need a snapshot to catch up");
 }
 
