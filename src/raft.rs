@@ -92,12 +92,21 @@ pub enum Message {
         prev_log_term: Term,
         entries: Vec<Entry>,
         leader_commit: Index,
+        /// The leader's latest ReadIndex round (see `RaftNode::read`), echoed
+        /// back in the response.
+        #[serde(default)]
+        read_round: u64,
     },
     /// On success, `match_index` is the last index the follower now shares
     /// with the leader. On failure, it's a hint about where to retry from.
     AppendEntriesResponse {
         success: bool,
         match_index: Index,
+        /// The `read_round` of the AppendEntries this answers (0 otherwise).
+        /// Answering round r says "you were still my leader when you sent
+        /// round r", which is what confirms the reads waiting on it.
+        #[serde(default)]
+        read_round: u64,
     },
     /// "You're so far behind that the entries you need are gone. Here's the
     /// whole map instead." Answered with an `AppendEntriesResponse`.
@@ -134,6 +143,36 @@ pub struct Applied {
     pub result: Option<String>,
 }
 
+/// How a read handed to `RaftNode::read` ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadOutcome {
+    /// The value, read once this node was sure it was still the leader and
+    /// had applied everything committed when the read arrived.
+    Value(Option<String>),
+    /// This node stopped being the leader first: ask the new one.
+    NotLeader,
+}
+
+/// A finished read, with the `ctx` the caller gave it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadDone {
+    pub ctx: u64,
+    pub outcome: ReadOutcome,
+}
+
+/// A read waiting for its leadership check and for the map to catch up.
+struct PendingRead {
+    ctx: u64,
+    key: String,
+    /// The commit index when it arrived, or `None` if this leader hadn't
+    /// committed an entry of its own term yet (then it's taken once it has).
+    index: Option<Index>,
+    /// The heartbeat round that confirms it.
+    round: u64,
+    acks: BTreeSet<NodeId>,
+    confirmed: bool,
+}
+
 /// Deliberate bugs, for proving that the simulator's checks catch real
 /// safety violations. TESTING ONLY: all are off by default.
 #[derive(Clone, Debug, Default)]
@@ -155,6 +194,9 @@ pub struct Bugs {
     /// Grant pre-votes even while still hearing from a leader, so a node that
     /// rejoins after being cut off can depose a healthy leader.
     pub pre_vote_ignores_leader: bool,
+    /// Answer ReadIndex reads without confirming leadership with a majority,
+    /// so a deposed leader that doesn't know it yet serves stale values.
+    pub read_index_skips_quorum: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -252,6 +294,16 @@ pub struct RaftNode {
     rng: ChaCha8Rng,
     outbox: Vec<Envelope>,
     applied: Vec<Applied>,
+    /// Leader only: reads waiting to be answered, oldest first.
+    reads: Vec<PendingRead>,
+    /// Leader only: the latest heartbeat round started for reads.
+    read_round: u64,
+    /// A read is waiting for the next round to start.
+    read_round_wanted: bool,
+    /// The `read_round` of the message being handled, for its response.
+    echo_round: u64,
+    /// Reads finished (or failed) since the last `take_reads`.
+    reads_done: Vec<ReadDone>,
 }
 
 impl RaftNode {
@@ -300,6 +352,11 @@ impl RaftNode {
             rng,
             outbox: Vec::new(),
             applied: Vec::new(),
+            reads: Vec::new(),
+            read_round: 0,
+            read_round_wanted: false,
+            echo_round: 0,
+            reads_done: Vec::new(),
         };
         node.reset_election_timer();
         node
@@ -398,10 +455,91 @@ impl RaftNode {
         Some((index, self.hs.term))
     }
 
+    /// Read `key` without writing to the log (ReadIndex, dissertation 6.4).
+    /// Only the leader accepts reads; returns false otherwise. The answer
+    /// comes out of `take_reads` with the same `ctx`, once
+    ///
+    /// 1. this leader has committed an entry of its own term (so its commit
+    ///    index covers everything committed before it was elected),
+    /// 2. a majority has answered a heartbeat sent after the read arrived (so
+    ///    no newer leader can have committed anything yet), and
+    /// 3. it has applied everything up to the commit index the read saw.
+    ///
+    /// Reads that arrive together share one heartbeat round.
+    pub fn read(&mut self, ctx: u64, key: String) -> bool {
+        if self.role != Role::Leader {
+            return false;
+        }
+        let index = (self.term_at(self.commit_index) == Some(self.hs.term)).then_some(self.commit_index);
+        let mut read =
+            PendingRead { ctx, key, index, round: self.read_round + 1, acks: BTreeSet::new(), confirmed: false };
+        if self.cfg.bugs.read_index_skips_quorum || self.peers.is_empty() {
+            read.confirmed = true;
+        } else {
+            self.read_round_wanted = true;
+        }
+        self.reads.push(read);
+        self.finish_reads();
+        true
+    }
+
+    /// Reads finished since the last call: answered, or failed because this
+    /// node stopped being the leader.
+    pub fn take_reads(&mut self) -> Vec<ReadDone> {
+        std::mem::take(&mut self.reads_done)
+    }
+
+    /// Answer every read that is now safe to answer, in order of arrival.
+    fn finish_reads(&mut self) {
+        if self.role != Role::Leader {
+            for r in self.reads.drain(..) {
+                self.reads_done.push(ReadDone { ctx: r.ctx, outcome: ReadOutcome::NotLeader });
+            }
+            return;
+        }
+        let own_term_committed = self.term_at(self.commit_index) == Some(self.hs.term);
+        for r in &mut self.reads {
+            if r.index.is_none() && own_term_committed {
+                r.index = Some(self.commit_index);
+            }
+        }
+        while let Some(r) = self.reads.first() {
+            let ready = r.confirmed && r.index.is_some_and(|i| self.last_applied >= i);
+            if !ready {
+                break;
+            }
+            let r = self.reads.remove(0);
+            let value = self.kv.get(&r.key).cloned();
+            self.reads_done.push(ReadDone { ctx: r.ctx, outcome: ReadOutcome::Value(value) });
+        }
+    }
+
+    /// `peer` answered an AppendEntries from round `round` of this term.
+    fn ack_reads(&mut self, peer: NodeId, round: u64) {
+        let quorum = self.quorum();
+        for r in &mut self.reads {
+            if !r.confirmed && r.round <= round {
+                r.acks.insert(peer);
+                if r.acks.len() + 1 >= quorum {
+                    r.confirmed = true;
+                }
+            }
+        }
+        self.finish_reads();
+    }
+
     /// Messages this node wants to send. The disk is synced (fsynced) first, so
     /// nothing leaves the node before the state it depends on is durable. Call
     /// this before `take_applied` and before answering any client.
     pub fn take_messages(&mut self) -> Vec<Envelope> {
+        if self.read_round_wanted && self.role == Role::Leader {
+            // One heartbeat to everyone confirms every read that's waiting.
+            self.read_round_wanted = false;
+            self.pending_broadcast = false;
+            self.read_round += 1;
+            self.heartbeat_elapsed = 0;
+            self.broadcast_append();
+        }
         if self.pending_broadcast {
             self.pending_broadcast = false;
             if self.role == Role::Leader {
@@ -445,6 +583,7 @@ impl RaftNode {
                             // well be serving it by now. Stop acting as leader.
                             let term = self.hs.term;
                             self.become_follower(term, None);
+                            self.finish_reads();
                             return;
                         }
                     }
@@ -473,6 +612,17 @@ impl RaftNode {
         if env.to != self.cfg.id {
             return;
         }
+        self.echo_round = match env.msg {
+            Message::AppendEntries { read_round, .. } => read_round,
+            _ => 0,
+        };
+        self.step_inner(env);
+        if self.role != Role::Leader && !self.reads.is_empty() {
+            self.finish_reads();
+        }
+    }
+
+    fn step_inner(&mut self, env: Envelope) {
         // A pre-vote request carries a term nobody has taken yet, and a yes to
         // one carries the term asked about: neither moves anyone's term.
         let pre_vote = match env.msg {
@@ -497,9 +647,10 @@ impl RaftNode {
             match env.msg {
                 Message::RequestVote { .. } => self.send(env.from, Message::RequestVoteResponse { granted: false }),
                 Message::PreVote { .. } => self.send(env.from, Message::PreVoteResponse { granted: false }),
-                Message::AppendEntries { .. } | Message::InstallSnapshot { .. } => {
-                    self.send(env.from, Message::AppendEntriesResponse { success: false, match_index: 0 })
-                }
+                Message::AppendEntries { .. } | Message::InstallSnapshot { .. } => self.send(
+                    env.from,
+                    Message::AppendEntriesResponse { success: false, match_index: 0, read_round: self.echo_round },
+                ),
                 _ => {}
             }
             return;
@@ -527,10 +678,13 @@ impl RaftNode {
                     }
                 }
             }
-            Message::AppendEntries { prev_log_index, prev_log_term, entries, leader_commit } => {
+            Message::AppendEntries { prev_log_index, prev_log_term, entries, leader_commit, .. } => {
                 self.handle_append_entries(env.from, prev_log_index, prev_log_term, entries, leader_commit)
             }
-            Message::AppendEntriesResponse { success, match_index } => {
+            Message::AppendEntriesResponse { success, match_index, read_round } => {
+                if self.role == Role::Leader && read_round > 0 {
+                    self.ack_reads(env.from, read_round);
+                }
                 self.handle_append_response(env.from, success, match_index)
             }
             Message::InstallSnapshot { snapshot } => self.handle_install_snapshot(env.from, snapshot),
@@ -634,6 +788,8 @@ impl RaftNode {
         self.heartbeat_elapsed = 0;
         self.recent_active.clear();
         self.quorum_elapsed = 0;
+        self.read_round = 0;
+        self.read_round_wanted = false;
         self.snapshot_in_flight.clear();
         let last = self.last_index();
         for &p in &self.peers {
@@ -705,7 +861,8 @@ impl RaftNode {
         let s = self.sent_index.entry(peer).or_insert(0);
         *s = (*s).max(sent);
         let leader_commit = self.commit_index;
-        self.send(peer, Message::AppendEntries { prev_log_index, prev_log_term, entries, leader_commit });
+        let read_round = self.read_round;
+        self.send(peer, Message::AppendEntries { prev_log_index, prev_log_term, entries, leader_commit, read_round });
     }
 
     fn handle_append_response(&mut self, peer: NodeId, success: bool, match_index: Index) {
@@ -785,7 +942,10 @@ impl RaftNode {
         if prev_log_index < snap {
             let covered = (snap - prev_log_index) as usize;
             if covered >= entries.len() {
-                return self.send(leader, Message::AppendEntriesResponse { success: true, match_index: snap });
+                return self.send(
+                    leader,
+                    Message::AppendEntriesResponse { success: true, match_index: snap, read_round: self.echo_round },
+                );
             }
             entries.drain(..covered);
             prev_log_index = snap;
@@ -797,7 +957,10 @@ impl RaftNode {
         // at every index before it too (the Log Matching property).
         if prev_log_index > self.last_index() {
             let hint = self.last_index();
-            return self.send(leader, Message::AppendEntriesResponse { success: false, match_index: hint });
+            return self.send(
+                leader,
+                Message::AppendEntriesResponse { success: false, match_index: hint, read_round: self.echo_round },
+            );
         }
         let our_term = self.term_at(prev_log_index);
         if our_term != Some(prev_log_term) && !self.cfg.bugs.skip_log_check {
@@ -808,7 +971,10 @@ impl RaftNode {
                 first -= 1;
             }
             let hint = (first - 1).max(self.commit_index.min(prev_log_index - 1));
-            return self.send(leader, Message::AppendEntriesResponse { success: false, match_index: hint });
+            return self.send(
+                leader,
+                Message::AppendEntriesResponse { success: false, match_index: hint, read_round: self.echo_round },
+            );
         }
 
         // Skip entries we already have. At the first one we don't (or that
@@ -827,7 +993,10 @@ impl RaftNode {
             self.commit_index = leader_commit.min(last_new).max(self.commit_index);
             self.apply_committed();
         }
-        self.send(leader, Message::AppendEntriesResponse { success: true, match_index: last_new });
+        self.send(
+            leader,
+            Message::AppendEntriesResponse { success: true, match_index: last_new, read_round: self.echo_round },
+        );
     }
 
     /// The leader sent its snapshot because we're too far behind for entries.
@@ -838,7 +1007,10 @@ impl RaftNode {
         let index = snapshot.last_index;
         if index <= self.commit_index {
             // We already have everything it covers.
-            return self.send(leader, Message::AppendEntriesResponse { success: true, match_index: index });
+            return self.send(
+                leader,
+                Message::AppendEntriesResponse { success: true, match_index: index, read_round: self.echo_round },
+            );
         }
         // If our log agrees with the snapshot at its last entry, keep whatever we
         // have after it; otherwise our log is no use and goes entirely.
@@ -857,7 +1029,10 @@ impl RaftNode {
         self.disk.save_snapshot(&self.snapshot, &self.hs, &self.log);
         self.durable = self.last_index();
         self.installed = Some(index);
-        self.send(leader, Message::AppendEntriesResponse { success: true, match_index: index });
+        self.send(
+            leader,
+            Message::AppendEntriesResponse { success: true, match_index: index, read_round: self.echo_round },
+        );
     }
 
     /// Once enough entries have been applied, fold them into a snapshot and
@@ -889,6 +1064,9 @@ impl RaftNode {
             self.applied.push(Applied { index, term: entry.term, payload: entry.payload, result });
         }
         self.maybe_snapshot();
+        if !self.reads.is_empty() {
+            self.finish_reads();
+        }
     }
 
     fn send(&mut self, to: NodeId, msg: Message) {
@@ -1009,10 +1187,19 @@ mod tests {
             from: 1,
             to: 2,
             term: 1,
-            msg: Message::AppendEntries { prev_log_index: 5, prev_log_term: 1, entries: vec![], leader_commit: 0 },
+            msg: Message::AppendEntries {
+                prev_log_index: 5,
+                prev_log_term: 1,
+                entries: vec![],
+                leader_commit: 0,
+                read_round: 0,
+            },
         };
         n.step(ae);
-        assert_eq!(n.take_messages()[0].msg, Message::AppendEntriesResponse { success: false, match_index: 0 });
+        assert_eq!(
+            n.take_messages()[0].msg,
+            Message::AppendEntriesResponse { success: false, match_index: 0, read_round: 0 }
+        );
     }
 
     #[test]
@@ -1027,7 +1214,7 @@ mod tests {
             from: 1,
             to: 2,
             term,
-            msg: Message::AppendEntries { prev_log_index, prev_log_term, entries, leader_commit },
+            msg: Message::AppendEntries { prev_log_index, prev_log_term, entries, leader_commit, read_round: 0 },
         };
         // Old leader (term 1) gave us entries 1..=3; only entry 1 was committed.
         n.step(ae(1, 0, 0, vec![e(1, 1, "a"), e(2, 1, "b"), e(3, 1, "c")], 1));
@@ -1215,6 +1402,81 @@ mod tests {
         let l = leader(&nodes);
         run_without(&mut nodes, l, 60);
         assert_eq!(nodes[l].role(), Role::Leader);
+    }
+
+    #[test]
+    fn read_index_answers_without_a_log_entry() {
+        let mut nodes: Vec<RaftNode> = (1..=3).map(|id| node(id, 3)).collect();
+        run(&mut nodes, 100);
+        let l = leader(&nodes);
+        nodes[l].propose(9, 1, put("a", "1")).unwrap();
+        run(&mut nodes, 5);
+        let last = nodes[l].last_index();
+        assert!(!nodes[(l + 1) % 3].read(1, "a".into()), "a follower must refuse reads");
+        assert!(nodes[l].read(7, "a".into()));
+        assert!(nodes[l].take_reads().is_empty(), "the read must wait for a heartbeat round");
+        let msgs = nodes[l].take_messages();
+        deliver(&mut nodes, msgs);
+        let done = nodes[l].take_reads();
+        assert_eq!(done, vec![ReadDone { ctx: 7, outcome: ReadOutcome::Value(Some("1".into())) }]);
+        assert_eq!(nodes[l].last_index(), last, "a read must not write to the log");
+    }
+
+    #[test]
+    fn many_reads_share_one_heartbeat_round() {
+        let mut nodes: Vec<RaftNode> = (1..=3).map(|id| node(id, 3)).collect();
+        run(&mut nodes, 100);
+        let l = leader(&nodes);
+        for ctx in 0..50 {
+            assert!(nodes[l].read(ctx, "k".into()));
+        }
+        let msgs = nodes[l].take_messages();
+        assert_eq!(msgs.len(), 2, "one AppendEntries per follower confirms all 50 reads");
+        deliver(&mut nodes, msgs);
+        assert_eq!(nodes[l].take_reads().len(), 50);
+    }
+
+    /// A leader cut off from the others (check-quorum off, so it doesn't find
+    /// out) must not answer reads: a new leader may have taken writes since.
+    /// The planted bug that skips the majority check answers with a stale value.
+    fn cut_off_leader_read(bug: bool) -> Vec<ReadDone> {
+        let mut nodes: Vec<RaftNode> = (1..=3)
+            .map(|id| {
+                let mut c = Config::new(id, vec![1, 2, 3], id);
+                c.check_quorum = false;
+                c.bugs.read_index_skips_quorum = bug;
+                RaftNode::new(c, Box::new(MemDisk::new()))
+            })
+            .collect();
+        run(&mut nodes, 100);
+        let old = leader(&nodes);
+        nodes[old].propose(9, 1, put("a", "old")).unwrap();
+        run(&mut nodes, 5);
+        run_without(&mut nodes, old, 100);
+        let new = (0..3).find(|&i| i != old && nodes[i].role() == Role::Leader).expect("a new leader");
+        nodes[new].propose(9, 2, put("a", "new")).unwrap();
+        run_without(&mut nodes, old, 10);
+        assert_eq!(nodes[old].role(), Role::Leader, "the old leader doesn't know yet");
+        assert!(nodes[old].read(1, "a".into()));
+        run_without(&mut nodes, old, 20);
+        nodes[old].take_reads()
+    }
+
+    #[test]
+    fn cut_off_leader_does_not_serve_stale_reads() {
+        assert!(cut_off_leader_read(false).is_empty(), "no majority answered, so no answer");
+        let stale = cut_off_leader_read(true);
+        assert_eq!(stale, vec![ReadDone { ctx: 1, outcome: ReadOutcome::Value(Some("old".into())) }]);
+    }
+
+    #[test]
+    fn reads_fail_over_when_the_leader_steps_down() {
+        let mut nodes: Vec<RaftNode> = (1..=3).map(|id| node(id, 3)).collect();
+        run(&mut nodes, 100);
+        let l = leader(&nodes);
+        assert!(nodes[l].read(3, "a".into()));
+        run_without(&mut nodes, l, 60); // check-quorum makes it step down
+        assert_eq!(nodes[l].take_reads(), vec![ReadDone { ctx: 3, outcome: ReadOutcome::NotLeader }]);
     }
 
     #[test]

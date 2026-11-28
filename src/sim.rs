@@ -33,7 +33,7 @@
 
 use crate::kv::Command;
 use crate::linearizability::{self, Op, OpKind, Outcome};
-use crate::raft::{Bugs, Config, Envelope, Index, Message, NodeId, Payload, RaftNode, Role, Term};
+use crate::raft::{Bugs, Config, Envelope, Index, Message, NodeId, Payload, RaftNode, ReadOutcome, Role, Term};
 use crate::storage::MemDisk;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -87,6 +87,9 @@ pub struct SimConfig {
     pub pre_vote: bool,
     /// Leaders that lose touch with a majority step down.
     pub check_quorum: bool,
+    /// Gets are answered by ReadIndex (no log entry) instead of going
+    /// through the log like writes.
+    pub read_index: bool,
     /// Deliberate bugs to switch on (for testing the checks).
     pub bugs: Bugs,
 }
@@ -122,6 +125,7 @@ impl SimConfig {
             // Taken from the seed directly so the draws above don't change.
             pre_vote: !seed.is_multiple_of(4),
             check_quorum: !seed.is_multiple_of(3),
+            read_index: !seed.is_multiple_of(5),
         }
     }
 }
@@ -145,6 +149,8 @@ pub struct SimReport {
     pub applies_checked: u64,
     /// Client operations that got an answer.
     pub ops_ok: u64,
+    /// Gets answered by ReadIndex, without a log entry.
+    pub index_reads: u64,
     /// Client operations that timed out (outcome unknown).
     pub ops_unknown: u64,
     /// Times a client re-sent a request after a timeout or a redirect.
@@ -183,6 +189,7 @@ impl SimReport {
             committed: 0,
             applies_checked: 0,
             ops_ok: 0,
+            index_reads: 0,
             ops_unknown: 0,
             retries: 0,
             crashes: 0,
@@ -271,6 +278,10 @@ pub struct Sim {
     node_applied: Vec<Index>,
     /// Per node: client requests proposed at a log index, waiting to be applied.
     pending: Vec<BTreeMap<Index, (Term, ClientId, u64)>>,
+    /// Per node: ReadIndex reads handed to it, by the ctx it was given.
+    pending_reads: Vec<BTreeMap<u64, (ClientId, u64)>>,
+    next_read: u64,
+    index_reads: u64,
     clients: Vec<Client>,
     /// Every client operation, in the order they were started.
     history: Vec<Op>,
@@ -319,6 +330,9 @@ impl Sim {
             last_role: vec![(Role::Follower, 0); cfg.nodes],
             node_applied: vec![0; cfg.nodes],
             pending: vec![BTreeMap::new(); cfg.nodes],
+            pending_reads: vec![BTreeMap::new(); cfg.nodes],
+            next_read: 0,
+            index_reads: 0,
             up: vec![true; cfg.nodes],
             restart_at: vec![u64::MAX; cfg.nodes],
             configs,
@@ -368,6 +382,7 @@ impl Sim {
             committed: self.nodes.iter().map(|n| n.commit_index()).max().unwrap_or(0),
             applies_checked: self.applies_checked,
             ops_ok: answered,
+            index_reads: self.index_reads,
             ops_unknown: self.history.len() as u64 - answered,
             retries: self.retries,
             crashes: self.crashes,
@@ -489,6 +504,7 @@ impl Sim {
         self.up[i] = false;
         self.crashes += 1;
         self.pending[i].clear();
+        self.pending_reads[i].clear();
         self.restart_at[i] = self.now + self.rng.gen_range(10..=400);
         let (id, back) = (self.nodes[i].id(), self.restart_at[i]);
         self.log(|| format!("node {id} CRASHED (back at t={back})"));
@@ -534,6 +550,21 @@ impl Sim {
             if let Command::Get { key } = &cmd {
                 let value = self.nodes[i].kv().get(key).cloned();
                 return self.respond(client, req, id, Reply::Done(value));
+            }
+        }
+        if self.cfg.read_index {
+            if let Command::Get { key } = &cmd {
+                let ctx = self.next_read;
+                self.next_read += 1;
+                if !self.nodes[i].read(ctx, key.clone()) {
+                    let hint = self.nodes[i].leader();
+                    return self.respond(client, req, id, Reply::NotLeader(hint));
+                }
+                self.pending_reads[i].insert(ctx, (client, req));
+                if self.maybe_crash_mid_step(i) {
+                    return;
+                }
+                return self.collect(i);
             }
         }
         // The leader stamps the command with its clock: 10 ms per tick.
@@ -694,6 +725,18 @@ impl Sim {
             self.send(NetMsg::Raft(env));
         }
         self.record_applied(i, true);
+        let id = self.nodes[i].id();
+        for done in self.nodes[i].take_reads() {
+            let Some((client, req)) = self.pending_reads[i].remove(&done.ctx) else { continue };
+            let reply = match done.outcome {
+                ReadOutcome::Value(v) => {
+                    self.index_reads += 1;
+                    Reply::Done(v)
+                }
+                ReadOutcome::NotLeader => Reply::NotLeader(self.nodes[i].leader()),
+            };
+            self.respond(client, req, id, reply);
+        }
     }
 
     /// Check what node `i` applied (and any snapshot it installed) against the

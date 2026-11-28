@@ -6,6 +6,9 @@
 //! - Check-quorum: a leader that loses touch with the majority steps down by
 //!   itself and answers its waiting clients, instead of waiting for them to
 //!   time out. (Pre-vote is tested in the simulator and in `raft.rs`.)
+//! - ReadIndex: gets are answered by the leader after a heartbeat round,
+//!   without writing to the log (`--read-path log` keeps the old way), and a
+//!   leader cut off from the majority never answers a read.
 
 use raftkv::client::{Client, ClusterClient};
 use raftkv::protocol::{Call, Request, Response};
@@ -138,6 +141,59 @@ fn leader_that_loses_the_majority_steps_down_by_itself() {
     assert!(took < Duration::from_secs(3), "took {took:?}");
     let s = ClusterClient::status(&addrs[l]).unwrap();
     assert_ne!(s.role, "Leader");
+    drop(nodes);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn cluster(name: &str, extra: &[&str]) -> (PathBuf, Vec<String>, Vec<Option<Node>>) {
+    let dir = temp_dir(name);
+    let addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let peers = addrs.iter().enumerate().map(|(i, a)| format!("{}={a}", i + 1)).collect::<Vec<_>>().join(",");
+    let nodes = (1..=3).map(|id| Some(start_with(id, &peers, &dir, extra))).collect();
+    (dir, addrs, nodes)
+}
+
+/// How much the leader's log grows while 200 gets are answered.
+fn log_growth_for_reads(read_path: &str) -> u64 {
+    let (dir, addrs, nodes) = cluster(&format!("reads-{read_path}"), &["--read-path", read_path]);
+    let l = find_leader(&addrs);
+    let mut c = ClusterClient::new(addrs.clone());
+    assert!(matches!(c.put("k", "v"), Ok(Response::Value(_))));
+    let before = ClusterClient::status(&addrs[l]).unwrap();
+    for _ in 0..200 {
+        match c.get("k") {
+            Ok(Response::Value(v)) => assert_eq!(v.as_deref(), Some("v")),
+            other => panic!("get failed: {other:?}"),
+        }
+    }
+    let after = ClusterClient::status(&addrs[l]).unwrap();
+    assert_eq!(after.term, before.term, "leadership changed during the test");
+    drop(nodes);
+    std::fs::remove_dir_all(&dir).ok();
+    after.last_log_index - before.last_log_index
+}
+
+#[test]
+fn read_index_gets_do_not_write_to_the_log() {
+    assert_eq!(log_growth_for_reads("index"), 0);
+    assert!(log_growth_for_reads("log") >= 200, "with --read-path log every get is a log entry");
+}
+
+#[test]
+fn cut_off_leader_does_not_answer_reads() {
+    // Check-quorum off, so the old leader keeps believing it leads; the reads
+    // must still never be answered from its (possibly stale) map.
+    let (dir, addrs, mut nodes) = cluster("read-cut-off", &["--no-check-quorum", "--request-timeout-ms", "1500"]);
+    let l = find_leader(&addrs);
+    let mut c = Client::connect_with(&addrs[l], Duration::from_secs(1), Duration::from_secs(10)).unwrap();
+    assert!(matches!(c.put("k", "v"), Ok(Response::Value(_))));
+    for (i, n) in nodes.iter_mut().enumerate() {
+        if i != l {
+            *n = None;
+        }
+    }
+    let resp = c.get("k");
+    assert!(matches!(resp, Ok(Response::Error(_))), "a leader with no majority answered a read: {resp:?}");
     drop(nodes);
     std::fs::remove_dir_all(&dir).ok();
 }

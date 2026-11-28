@@ -9,6 +9,7 @@
 //!     raftkv-sim --bug-stale-reads    another: any node answers reads from its own copy
 //!     raftkv-sim --bug-ignore-snapshot another: a follower ignores the data in a snapshot
 //!     raftkv-sim --bug-send-before-sync another: messages leave before the disk is synced
+//!     raftkv-sim --bug-read-index-skips-quorum another: a leader answers reads without checking it still leads
 
 use raftkv::raft::Bugs;
 use raftkv::sim::{run_seeds, Sim, SimConfig};
@@ -16,7 +17,7 @@ use raftkv::sim::{run_seeds, Sim, SimConfig};
 fn usage() -> ! {
     eprintln!(
         "usage: raftkv-sim [--seeds N] [--start S] [--seed S [--verbose]] \
-         [--bug-vote-twice] [--bug-skip-log-check] [--bug-stale-reads] [--bug-ignore-snapshot] [--bug-send-before-sync]"
+         [--bug-vote-twice] [--bug-skip-log-check] [--bug-stale-reads] [--bug-ignore-snapshot] [--bug-send-before-sync] [--bug-read-index-skips-quorum]"
     );
     std::process::exit(2);
 }
@@ -37,6 +38,7 @@ fn main() {
             "--bug-stale-reads" => bugs.stale_reads = true,
             "--bug-ignore-snapshot" => bugs.ignore_snapshot_data = true,
             "--bug-send-before-sync" => bugs.send_before_sync = true,
+            "--bug-read-index-skips-quorum" => bugs.read_index_skips_quorum = true,
             _ => usage(),
         }
     }
@@ -101,6 +103,7 @@ fn main() {
     let committed: u64 = reports.iter().map(|r| r.committed).sum();
     let applies: u64 = reports.iter().map(|r| r.applies_checked).sum();
     let ops: u64 = reports.iter().map(|r| r.ops_ok + r.ops_unknown).sum();
+    let index_reads: u64 = reports.iter().map(|r| r.index_reads).sum();
     let unknown: u64 = reports.iter().map(|r| r.ops_unknown).sum();
     let crashes: u64 = reports.iter().map(|r| r.crashes).sum();
     let mid_step: u64 = reports.iter().map(|r| r.mid_step_crashes).sum();
@@ -119,7 +122,7 @@ fn main() {
          {snapshots} snapshots installed ({snapshots_sent} sent)"
     );
     println!(
-        "  {ops} client operations checked for linearizability ({unknown} never answered), {expired} client sessions expired, \
+        "  {ops} client operations checked for linearizability ({unknown} never answered, {index_reads} reads by ReadIndex), {expired} client sessions expired, \
          {unchecked} histories too large to check"
     );
     if unchecked > 0 {

@@ -32,8 +32,9 @@
 //! queue behind a crowd of clients, there's a cap on open client connections,
 //! and a request line has a maximum length.
 
+use raftkv::kv::Command;
 use raftkv::protocol::{Call, Request, Response, Status};
-use raftkv::raft::{Config, Envelope, Index, NodeId, RaftNode, Role, Term};
+use raftkv::raft::{Config, Envelope, Index, NodeId, RaftNode, ReadOutcome, Role, Term};
 use raftkv::storage::FileDisk;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -106,13 +107,15 @@ struct Args {
     cluster_token: Option<String>,
     pre_vote: bool,
     check_quorum: bool,
+    /// Answer gets with ReadIndex (true, the default) or through the log.
+    read_index: bool,
 }
 
 fn usage(err: &str) -> ! {
     if !err.is_empty() {
         eprintln!("error: {err}");
     }
-    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR] [--snapshot-every N] [--request-timeout-ms N] [--cluster-token TOKEN] [--no-pre-vote] [--no-check-quorum]");
+    eprintln!("usage: raftkv-server --id N --peers 1=HOST:PORT,2=HOST:PORT,... [--listen HOST:PORT] [--data DIR] [--snapshot-every N] [--request-timeout-ms N] [--cluster-token TOKEN] [--no-pre-vote] [--no-check-quorum] [--read-path index|log]");
     std::process::exit(2);
 }
 
@@ -120,7 +123,7 @@ fn parse_args() -> Args {
     let (mut id, mut peers, mut listen, mut data) = (None, BTreeMap::new(), None, None);
     let mut snapshot_every = 10_000u64;
     let mut request_timeout = Duration::from_secs(5);
-    let (mut pre_vote, mut check_quorum) = (true, true);
+    let (mut pre_vote, mut check_quorum, mut read_index) = (true, true, true);
     let mut cluster_token = std::env::var("RAFTKV_CLUSTER_TOKEN").ok().filter(|t| !t.is_empty());
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -146,6 +149,13 @@ fn parse_args() -> Args {
             "--cluster-token" => cluster_token = Some(value()),
             "--no-pre-vote" => pre_vote = false,
             "--no-check-quorum" => check_quorum = false,
+            "--read-path" => {
+                read_index = match value().as_str() {
+                    "index" => true,
+                    "log" => false,
+                    _ => usage("--read-path must be index or log"),
+                }
+            }
             "-h" | "--help" => usage(""),
             other => usage(&format!("unknown argument {other}")),
         }
@@ -155,7 +165,7 @@ fn parse_args() -> Args {
         usage("--peers must include this node's own id and address");
     }
     let data = data.unwrap_or_else(|| PathBuf::from(format!("data/n{id}")));
-    Args { id, peers, listen, data, snapshot_every, request_timeout, cluster_token, pre_vote, check_quorum }
+    Args { id, peers, listen, data, snapshot_every, request_timeout, cluster_token, pre_vote, check_quorum, read_index }
 }
 
 /// A client request on its way to the driver, with where to send the answer.
@@ -218,7 +228,7 @@ async fn main() -> std::io::Result<()> {
         Arc::new(PeerCheck { id, members: args.peers.keys().copied().collect(), token: args.cluster_token.clone() });
     tokio::spawn(accept_loop(listener, inbox, check));
 
-    driver(node, peers_rx, clients_rx, outboxes, args.peers, args.request_timeout).await;
+    driver(node, peers_rx, clients_rx, outboxes, args.peers, args.request_timeout, args.read_index).await;
     Ok(())
 }
 
@@ -230,6 +240,7 @@ async fn driver(
     outboxes: BTreeMap<NodeId, mpsc::Sender<Envelope>>,
     addrs: BTreeMap<NodeId, String>,
     request_timeout: Duration,
+    read_index: bool,
 ) {
     let id = node.id();
     let mut ticker = tokio::time::interval(TICK);
@@ -238,6 +249,10 @@ async fn driver(
     // to give up on them. Later indexes were proposed later, so the deadlines
     // are in order too.
     let mut waiting: BTreeMap<Index, (Term, Instant, oneshot::Sender<Response>)> = BTreeMap::new();
+    // Gets handed to `RaftNode::read`, by the number we gave them (which only
+    // goes up, so the deadlines are in order too).
+    let mut reads: BTreeMap<u64, (Instant, oneshot::Sender<Response>)> = BTreeMap::new();
+    let mut next_read = 0u64;
     let mut last_role = (node.role(), node.term());
 
     loop {
@@ -274,6 +289,17 @@ async fn driver(
                 None => {
                     let _ = reply.send(Response::Status(status(&node)));
                 }
+                // A get needs no log entry: the leader checks it's still the
+                // leader and answers from its map (ReadIndex).
+                Some(Command::Get { key }) if read_index => {
+                    next_read += 1;
+                    if node.read(next_read, key) {
+                        reads.insert(next_read, (Instant::now() + request_timeout, reply));
+                    } else {
+                        let leader = node.leader().filter(|&l| l != id).and_then(|l| addrs.get(&l).cloned());
+                        let _ = reply.send(Response::NotLeader { leader });
+                    }
+                }
                 Some(cmd) => match node.propose_at(call.client, call.seq, cmd, now_ms()) {
                     Some((index, term)) => {
                         waiting.insert(index, (term, Instant::now() + request_timeout, reply));
@@ -302,6 +328,17 @@ async fn driver(
                 } else {
                     // Another leader's entry won this slot; ours was dropped.
                     Response::Error("leadership changed before the request committed; retry".into())
+                };
+                let _ = reply.send(resp);
+            }
+        }
+        for done in node.take_reads() {
+            if let Some((_, reply)) = reads.remove(&done.ctx) {
+                let resp = match done.outcome {
+                    ReadOutcome::Value(v) => Response::Value(v),
+                    ReadOutcome::NotLeader => Response::NotLeader {
+                        leader: node.leader().filter(|&l| l != id).and_then(|l| addrs.get(&l).cloned()),
+                    },
                 };
                 let _ = reply.send(resp);
             }
@@ -339,6 +376,15 @@ async fn driver(
             }
             let (_, _, reply) = entry.remove();
             let _ = reply.send(Response::Error("timed out waiting for the entry to commit; retry".into()));
+        }
+        // A read stays waiting if this leader can't reach a majority. (The
+        // node still holds it; when it finishes later there's no one to tell.)
+        while let Some(entry) = reads.first_entry() {
+            if entry.get().0 > now {
+                break;
+            }
+            let (_, reply) = entry.remove();
+            let _ = reply.send(Response::Error("timed out confirming leadership for the read; retry".into()));
         }
 
         if (node.role(), node.term()) != last_role {
