@@ -197,10 +197,13 @@ impl ClusterClient {
 }
 
 /// A client id that is very unlikely to clash with any other client's.
+///
+/// It is always below 2^62: the server gives connections that don't number
+/// their requests ids with bit 62 set, so the two kinds can never collide.
 fn random_id() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     h.write_u32(std::process::id());
-    h.finish() >> 1 // Leave room so it always fits in a JSON-safe integer range.
+    h.finish() >> 2
 }
