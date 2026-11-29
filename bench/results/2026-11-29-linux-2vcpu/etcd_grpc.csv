@@ -1,0 +1,16 @@
+system,workload,run,ops_s,p50,p99,errors
+etcd-grpc,w1,1,1165,0.81,1.79,0
+etcd-grpc,w1,2,1148,0.82,1.92,0
+etcd-grpc,w1,3,1123,0.85,1.73,0
+etcd-grpc,w16,1,4473,3.38,7.65,0
+etcd-grpc,w16,2,4443,3.38,8.12,0
+etcd-grpc,w16,3,4994,3.03,6.89,0
+etcd-grpc,w64,1,8296,7.37,15.57,0
+etcd-grpc,w64,2,8368,7.30,14.83,0
+etcd-grpc,w64,3,8318,7.35,14.74,0
+etcd-grpc,r64,1,17680,3.47,8.11,0
+etcd-grpc,r64,2,17410,3.52,8.26,0
+etcd-grpc,r64,3,18228,3.36,8.00,0
+etcd-grpc,mix64,1,9719,6.29,13.33,0
+etcd-grpc,mix64,2,9423,6.41,13.88,0
+etcd-grpc,mix64,3,8922,6.80,14.99,0

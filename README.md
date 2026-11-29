@@ -30,7 +30,8 @@ fault scenarios with a **linearizability checker**, and in a real **tokio/TCP cl
 - **Bounded resources:** bounded queues with peer traffic first, capped client connections and request
   sizes, and client sessions that expire deterministically by leader timestamps in the log.
 - **Leader failover in about 430 ms** under load, with zero lost writes.
-- **Benchmarked against etcd** on the same hardware, using the same load generator.
+- **Benchmarked against etcd** on the same hardware. On Linux, with etcd over native gRPC, RaftKV
+  reached 3.4x etcd's write throughput at a third of its p99 latency ([`bench/`](bench/)).
 
 ## Architecture
 
@@ -168,6 +169,22 @@ The 50/50 mix doesn't improve. The heartbeat that confirms a read also carries t
 entries, and followers answer only after fsyncing them. etcd wasn't run again (it isn't on this
 machine), so the etcd column above is still the Phase 6 run. Comparing it with these numbers would
 mix two different days and etcd's slower HTTP gateway. Details: [`docs/phase-8.md`](docs/phase-8.md).
+
+**Linux rerun, etcd over native gRPC.** 3-node clusters on a 2-vCPU Linux machine, etcd v3.7.4 with
+default settings, clients connected to each leader, median of three 10-second runs, zero errors:
+
+| Workload | RaftKV ops/s | RaftKV p99 (ms) | etcd ops/s | etcd p99 (ms) |
+|---|---:|---:|---:|---:|
+| Writes, 1 client | 1,733 | 1.08 | 1,148 | 1.79 |
+| Writes, 16 clients | 12,186 | 2.93 | 4,473 | 7.65 |
+| Writes, 64 clients | 28,676 | 4.88 | 8,318 | 14.83 |
+| Reads, 64 clients | 73,454 | 1.68 | 17,680 | 8.11 |
+| 50/50 mix, 64 clients | 29,315 | 4.94 | 9,423 | 13.88 |
+
+This run is CPU-bound (fsync takes 0.17 ms on this machine), so it measures work per operation: RaftKV
+does about a third of etcd's. Expect a smaller gap on machines with many cores. The HTTP gateway and
+follower forwarding used in Phase 6 cost etcd about 1.5x on writes. Method, raw data and scripts:
+[`bench/`](bench/README.md).
 
 **Failover under load** (32 clients, leader force-killed at t=8s):
 
@@ -310,6 +327,7 @@ src/
     raftkv-single.rs    Single-node server (no replication)
 tests/                  Integration tests (simulated and multi-process)
 scripts/                Failover demo and benchmark scripts
+bench/                  Linux benchmark against etcd over native gRPC, with raw results
 docs/                   Design notes and test results for each stage of development
 ```
 

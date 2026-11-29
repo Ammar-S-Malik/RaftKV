@@ -1,0 +1,10 @@
+[package]
+name = "etcd-grpc-bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+etcd-client = "0.14"
+tokio = { version = "1", features = ["full"] }
+rand = "0.8"
+
